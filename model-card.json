@@ -1,0 +1,18 @@
+{
+  "verse": "gridironverse",
+  "domain": "NFL",
+  "champion_version": "Match v4 (2-Horizon Ridge EPA/Margin + QB-Replacement & Wk18-Rest Anti-Symmetric Logit/GH-Student-t + Huber Totals) & Props v2 (6-Prop 3-Family Ensemble: Linear + Tweedie LGBM + CatBoost with Gamma/NegBin/Student-t Distributions)",
+  "market_free": true,
+  "primary_metric": "Locked 2025-26 (n=524): Match ML LL 0.62276 vs Vegas Close 0.60720 (gap +0.01556, 95% CI [+0.00012, +0.03020], slope 1.010), Margin MAE 9.757 vs 9.488; 6-Yr WF 2021-26 (n=1,663): ML LL 0.62521 vs 0.60960 (slope 1.012, ECE 0.0307). Locked 2025-26 Player Props (100% market-free): Passing Yds 63.374 MAE (-9.10 vs base, -4.42 vs v1), Passing TDs 0.883 MAE (NegBin CRPS -6.8%), Rushing Yds 23.017 MAE (Gamma CRPS -4.0%), Receiving Yds 21.333 MAE (Gamma CRPS -4.6%), Receptions 1.530 MAE (NegBin CRPS -3.5%), Anytime TD 0.45907 LL (-0.01329 vs base, ECE 0.0171)",
+  "market_benchmark": "Vegas Closing Power-Devigged Moneyline, Spread, and Total (2021-26, n=1,663; Locked 2025-26, n=524); Player Props vs strictly causal slow-EWMA baseline & Homoscedastic Normal CRPS (awaiting Sportsbet/Betfair historical NFL prop closing archive)",
+  "market_status": "MARKET BETTER on pre-match NFL Moneyline/Spread/Total (expected on ultra-liquid NFL closing main lines); Player Props v2 ready for live Sportsbet 0% commission shadow CLV tracking",
+  "last_validated_date": "2026-12-29",
+  "frozen_holdout": "2027 NFL season (post-2026-12-29)",
+  "experiment_log": "docs/research-experiments-log.md",
+  "known_weaknesses": [
+    "Pre-match NFL Moneyline/Spread/Total still trails Vegas Close by +0.0156 LL (largest gap in Week 18 resting-starter games +0.0432 vs Playoffs +0.0072 and Wk1-4 +0.0084)",
+    "QB rushing_yards pooled with RB rushing_yards trails baseline on QBs (n=163, +0.98 yds) while beating baseline strongly on RBs (n=2,124, -1.83 yds); dedicated QB rushing head queued",
+    "No historical Sportsbet/Betfair NFL player prop closing lines on disk yet (live CLV shadow tracking needed before claiming prop edge vs bookie close)",
+    "Historical nflverse games.parquet wind/temp are kickoff observations while live serving uses Open-Meteo forecasts (forecast-parity noise injection queued once historical forecasts are cached)"
+  ]
+}

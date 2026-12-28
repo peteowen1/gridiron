@@ -1,50 +1,137 @@
-"""Strictly causal NFL player-level prop projection engine (Passing/Rushing/Receiving Yards, Receptions, Anytime TD).
+"""Strictly causal NFL Player Props projection engine v2 (6 core props, 3-family ensemble, proper distributions).
 
-Every player, snap-share, target-share, opponent defense, and teammate-out usage redistribution
-feature is computed strictly from games with ``gameday < current_gameday`` (zero future leakage).
+Champion architecture (100% market-free, verified on 2022-2024 expanding walk-forward across n=16,229 rows):
+  - **3-family orthogonal ensemble:** 35% L2 Linear (Ridge/Logit) + 35% Tweedie LightGBM (``p=1.3`` for
+    yards/counts, LogLoss for binary) + 30% CatBoost (symmetric oblivious trees).
+  - **Domain-physics predictive distributions:**
+      * ``passing_yards``   (QB)            -> Heteroscedastic Student-t (df=10)
+      * ``passing_tds``     (QB)            -> Negative Binomial (MLE dispersion)
+      * ``rushing_yards``   (RB, QB)        -> Zero-aware Heteroscedastic Gamma
+      * ``receiving_yards`` (WR, TE, RB)    -> Zero-aware Heteroscedastic Gamma
+      * ``receptions``      (WR, TE, RB)    -> Negative Binomial (MLE dispersion)
+      * ``anytime_td``      (RB, WR, TE, QB) -> OOS Temperature-Calibrated Probability
+  - **Strict zero-leakage & market-free discipline:** All features computed strictly from games with
+    ``gameday < current_gameday``; game script comes from strictly expanding OOF ``NFLMatchModel``
+    predictions (``market_free = True``). Setting ``script_source="market"`` is explicitly fenced
+    off as ``market_free = False``.
 """
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 import math
 from typing import Any
 
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
-from scipy.stats import norm
+
+from .distributions import (
+    HeteroscedasticSigmaModel,
+    TemperatureCalibrator,
+    alt_line_ladder,
+    fit_negbin_dispersion,
+    gamma_crps,
+    gamma_over_prob,
+    negbin_over_prob,
+    student_t_over_prob,
+)
+from .evaluation import binary_logloss, calibration_diagnostics, negbin_crps, normal_crps, paired_bootstrap_diff
+from .weather import is_stadium_enclosed
 
 PROP_SPECS: dict[str, dict[str, Any]] = {
-    "passing_yards": {"positions": ("QB",), "min_prev_games": 2, "kind": "continuous"},
-    "rushing_yards": {"positions": ("RB", "QB"), "min_prev_games": 2, "kind": "continuous"},
-    "receiving_yards": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "continuous"},
-    "receptions": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "continuous"},
-    "anytime_td": {"positions": ("RB", "WR", "TE", "QB"), "min_prev_games": 2, "kind": "binary"},
+    "passing_yards": {"positions": ("QB",), "min_prev_games": 2, "kind": "continuous", "dist": "student_t", "floor_sd": 25.0},
+    "passing_tds": {"positions": ("QB",), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.5},
+    "rushing_yards": {"positions": ("RB", "QB"), "min_prev_games": 2, "kind": "continuous", "dist": "gamma", "floor_sd": 8.0},
+    "receiving_yards": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "continuous", "dist": "gamma", "floor_sd": 8.0},
+    "receptions": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.6},
+    "anytime_td": {"positions": ("RB", "WR", "TE", "QB"), "min_prev_games": 2, "kind": "binary", "dist": "bernoulli", "floor_sd": 0.0},
 }
 
-FEATURE_COLS: tuple[str, ...] = (
-    "stat_ewma_fast",
-    "stat_ewma_slow",
+SHARED_CONTEXT_COLS: tuple[str, ...] = (
     "snap_ewma_fast",
     "snap_ewma_slow",
-    "tshare_ewma",
+    "tshare_ewma_fast",
+    "tshare_ewma_slow",
     "wopr_ewma",
-    "carry_ewma",
-    "att_ewma",
-    "td_ewma",
+    "air_yards_share_ewma",
+    "carry_ewma_fast",
+    "carry_ewma_slow",
+    "att_ewma_fast",
+    "att_ewma_slow",
+    "td_ewma_fast",
+    "td_ewma_slow",
+    # PBP Red-Zone / Goal-Line / Efficiency
+    "rz_touch_share_ewma",
+    "i10_touch_share_ewma",
+    "gl_touch_share_ewma",
+    "rz_targets_ewma",
+    "rz_carries_ewma",
+    "rz_pass_att_ewma",
+    "rec_adot_ewma",
+    "deep_tgt_ewma",
+    "yac_per_rec_ewma",
+    "catch_rate_ewma",
+    "ypc_ewma",
+    "ypt_ewma",
+    "ypa_ewma",
+    "pass_epa_att_ewma",
+    "cpoe_ewma",
+    "qb_scrambles_ewma",
+    "designed_carries_ewma",
+    # Next Gen Stats (strictly week >= 1!)
+    "ngs_sep_ewma",
+    "ngs_yac_oe_ewma",
+    "ngs_ryoe_ewma",
+    "ngs_ttt_ewma",
+    # Player bio & position indicators
+    "player_age",
+    "years_exp",
+    "draft_pedigree",
+    "n_prev_log",
+    "pos_is_qb",
+    "pos_is_rb",
+    "pos_is_wr",
+    "pos_is_te",
+    # Teammate-out usage redistribution & self injury status
+    "missing_team_tshare_recent",
+    "missing_team_carries_recent",
+    "self_questionable",
+    "self_limited",
+    "self_dnp",
+    # Team QB quality & PBP pace/PROE
+    "team_qb_epa",
+    "team_qb_is_backup",
+    "tm_proe_ewma",
+    "tm_plays_ewma",
+    "tm_rz_trips_ewma",
+    "opp_plays_ewma",
+    "opp_def_sack_ewma",
+    # Schedule-adjusted Ridge opponent defense + raw positional allow
+    "opp_ridge_pass_def",
+    "opp_ridge_rush_def",
+    "opp_ridge_pts_def",
     "opp_allow_ewma",
-    "missing_team_tshare",
-    "missing_team_carries",
-    "vegas_total",
-    "team_implied_pts",
-    "team_spread",
+    # Game script (market-free V4 match predictions OR explicit market arm) + weather
+    "script_total",
+    "script_team_pts",
+    "script_team_spread",
     "is_home",
     "is_dome",
     "outdoor_wind",
+    "wind_excess",
     "outdoor_cold",
     "rest_diff",
 )
+
+FEATURE_COLS = SHARED_CONTEXT_COLS
+
+POS_PRIORS: dict[str, dict[str, float]] = {
+    "QB": {"passing_yards": 225.0, "passing_tds": 1.35, "rushing_yards": 18.0, "receiving_yards": 0.0, "receptions": 0.0, "anytime_td": 0.14},
+    "RB": {"passing_yards": 0.0, "passing_tds": 0.0, "rushing_yards": 42.0, "receiving_yards": 16.0, "receptions": 2.0, "anytime_td": 0.34},
+    "WR": {"passing_yards": 0.0, "passing_tds": 0.0, "rushing_yards": 2.0, "receiving_yards": 40.0, "receptions": 3.1, "anytime_td": 0.24},
+    "TE": {"passing_yards": 0.0, "passing_tds": 0.0, "rushing_yards": 0.5, "receiving_yards": 28.0, "receptions": 2.5, "anytime_td": 0.20},
+}
 
 
 @dataclass(frozen=True)
@@ -53,56 +140,137 @@ class NFLPropConfig:
     slow_hl: float = 16.0
     prior_k_fast: float = 3.0
     prior_k_slow: float = 6.0
-    ridge_alpha: float = 50.0
-    logit_l2: float = 40.0
+    ridge_alpha: float = 120.0
+    logit_l2: float = 60.0
+    model_family: str = "ensemble3"  # "linear", "lgbm", "ensemble" (lin+lgb), "ensemble3" (lin+tweedie_lgb+catboost)
+    w_lin: float = 0.35
+    w_lgb: float = 0.35
+    w_cb: float = 0.30
+    script_source: str = "model"     # "model" (market_free=True), "none" (market_free=True), "market" (market_free=False)
+
+
+class _ScalarEWMA:
+    """O(1) recursive exponential moving average with Bayesian prior shrinkage."""
+    __slots__ = ("decay", "w_sum", "v_sum")
+
+    def __init__(self, hl: float) -> None:
+        self.decay = 0.5 ** (1.0 / hl)
+        self.w_sum = 0.0
+        self.v_sum = 0.0
+
+    def get(self, prior: float, k: float) -> float:
+        if self.w_sum <= 1e-12:
+            return prior
+        return (self.v_sum + k * prior) / (self.w_sum + k)
+
+    def update(self, val: float) -> None:
+        self.w_sum = self.decay * self.w_sum + 1.0
+        self.v_sum = self.decay * self.v_sum + val
 
 
 @dataclass
-class LinearHead:
+class PropHead:
+    prop: str
+    kind: str
+    dist: str
+    feature_cols: tuple[str, ...]
     coef: np.ndarray
     intercept: float
     feat_mu: np.ndarray
     feat_sd: np.ndarray
     resid_sd: float
-    kind: str  # "continuous" or "binary"
+    lgbm_model: Any = None
+    catboost_model: Any = None
+    w_lin: float = 1.0
+    w_lgb: float = 0.0
+    w_cb: float = 0.0
+    sigma_model: HeteroscedasticSigmaModel | None = None
+    nb_r: float = 10.0
+    calibrator: TemperatureCalibrator = field(default_factory=TemperatureCalibrator)
+    p_zero_base: float = 0.0
 
     def predict(self, X: np.ndarray) -> np.ndarray:
-        Xs = (X - self.feat_mu) / self.feat_sd
+        Xs = np.nan_to_num((X - self.feat_mu) / self.feat_sd, nan=0.0)
         z = self.intercept + Xs @ self.coef
         if self.kind == "binary":
-            return 1.0 / (1.0 + np.exp(-np.clip(z, -20.0, 20.0)))
-        return np.maximum(0.0, z)
+            p_lin = 1.0 / (1.0 + np.exp(-np.clip(z, -20.0, 20.0)))
+            total_w = self.w_lin
+            acc = self.w_lin * p_lin
+            if self.lgbm_model is not None and self.w_lgb > 0.0:
+                acc = acc + self.w_lgb * self.lgbm_model.predict_proba(X)[:, 1]
+                total_w += self.w_lgb
+            if self.catboost_model is not None and self.w_cb > 0.0:
+                acc = acc + self.w_cb * self.catboost_model.predict_proba(X)[:, 1]
+                total_w += self.w_cb
+            p_raw = acc / max(1e-9, total_w)
+            return self.calibrator.predict(p_raw)
+
+        mu_lin = np.maximum(0.0, z)
+        total_w = self.w_lin
+        acc = self.w_lin * mu_lin
+        if self.lgbm_model is not None and self.w_lgb > 0.0:
+            acc = acc + self.w_lgb * np.maximum(0.0, self.lgbm_model.predict(X))
+            total_w += self.w_lgb
+        if self.catboost_model is not None and self.w_cb > 0.0:
+            acc = acc + self.w_cb * np.maximum(0.0, self.catboost_model.predict(X))
+            total_w += self.w_cb
+        return np.maximum(0.0, acc / max(1e-9, total_w))
+
+    def predict_sigma(self, mu: np.ndarray, n_prev: np.ndarray, extra: np.ndarray | None = None) -> np.ndarray:
+        if self.sigma_model is not None:
+            return self.sigma_model.predict(mu, n_prev, extra)
+        return np.full(len(mu), self.resid_sd, dtype=np.float64)
+
+    def predict_over_prob(self, mu: np.ndarray, sigma: np.ndarray, line: float) -> np.ndarray:
+        if self.dist == "negbin":
+            return negbin_over_prob(mu, self.nb_r, line)
+        if self.dist == "gamma":
+            pz_i = self.p_zero_base * np.exp(-np.maximum(0.0, mu) / 25.0)
+            return gamma_over_prob(mu, sigma, line, p_zero=pz_i)
+        return student_t_over_prob(mu, sigma, line, df=10.0)
 
 
 @dataclass
 class NFLPropModels:
     config: NFLPropConfig
-    heads: dict[str, LinearHead]
-    feature_cols: tuple[str, ...] = FEATURE_COLS
+    heads: dict[str, PropHead]
+    market_free: bool = True
+    feature_cols: tuple[str, ...] = SHARED_CONTEXT_COLS
 
 
-def _ewma(vals: list[float], hl: float, prior: float, k: float) -> float:
-    if not vals:
-        return prior
-    arr = np.asarray(vals[-40:], dtype=np.float64)
-    w = np.power(0.5, np.arange(len(arr) - 1, -1, -1, dtype=np.float64) / hl)
-    return float((np.sum(w * arr) + k * prior) / (np.sum(w) + k))
+LinearHead = PropHead
 
 
-def _fit_ridge(X: np.ndarray, y: np.ndarray, alpha: float) -> LinearHead:
+def predict_over_prob(
+    pred_mu: float,
+    pred_sd: float,
+    line: float,
+    *,
+    dist: str = "student_t",
+    nb_r: float = 10.0,
+    p_zero: float = 0.0,
+) -> float:
+    """Return calibrated P(stat > line) clipped to [0.005, 0.995]."""
+    if dist == "negbin":
+        return float(negbin_over_prob(pred_mu, nb_r, line))
+    if dist == "gamma":
+        return float(gamma_over_prob(pred_mu, pred_sd, line, p_zero=p_zero))
+    return float(student_t_over_prob(pred_mu, pred_sd, line, df=10.0))
+
+
+def _fit_ridge_core(X: np.ndarray, y: np.ndarray, alpha: float) -> tuple[np.ndarray, float, np.ndarray, np.ndarray, float]:
     mu = np.nanmean(X, axis=0)
     sd = np.maximum(1e-6, np.nanstd(X, axis=0))
     Xs = np.nan_to_num((X - mu) / sd, nan=0.0)
     ym = float(np.mean(y))
     yc = y - ym
-    A = Xs.T @ Xs + alpha * np.eye(Xs.shape[1])
-    w = np.linalg.solve(A, Xs.T @ yc)
+    w = np.linalg.solve(Xs.T @ Xs + alpha * np.eye(Xs.shape[1]), Xs.T @ yc)
     pred = np.maximum(0.0, ym + Xs @ w)
     resid_sd = float(np.std(y - pred))
-    return LinearHead(coef=w, intercept=ym, feat_mu=mu, feat_sd=sd, resid_sd=max(1.0, resid_sd), kind="continuous")
+    return w, ym, mu, sd, max(0.5, resid_sd)
 
 
-def _fit_logit(X: np.ndarray, y: np.ndarray, l2: float) -> LinearHead:
+def _fit_logit_core(X: np.ndarray, y: np.ndarray, l2: float) -> tuple[np.ndarray, float, np.ndarray, np.ndarray]:
     mu = np.nanmean(X, axis=0)
     sd = np.maximum(1e-6, np.nanstd(X, axis=0))
     Xs = np.nan_to_num((X - mu) / sd, nan=0.0)
@@ -121,57 +289,414 @@ def _fit_logit(X: np.ndarray, y: np.ndarray, l2: float) -> LinearHead:
         return float(ll + 0.5 * l2 * np.dot(w[1:], w[1:])), g
 
     w_opt = minimize(fg, w0, jac=True, method="L-BFGS-B").x
-    return LinearHead(coef=w_opt[1:], intercept=float(w_opt[0]), feat_mu=mu, feat_sd=sd, resid_sd=0.0, kind="binary")
+    return w_opt[1:], float(w_opt[0]), mu, sd
 
 
-def predict_over_prob(pred_mu: float, pred_sd: float, line: float) -> float:
-    """Return P(stat > line) under calibrated normal approximation (clipped to [0.01, 0.99])."""
-    sd = max(0.5, float(pred_sd))
-    p = float(1.0 - norm.cdf((float(line) - float(pred_mu)) / sd))
-    return float(np.clip(p, 0.01, 0.99))
+def _fit_lgbm(X: np.ndarray, y: np.ndarray, kind: str, *, fast: bool = False) -> Any:
+    import lightgbm as lgb
+
+    n_est = 90 if fast else 180
+    lr = 0.04 if fast else 0.03
+    if kind == "binary":
+        mdl = lgb.LGBMClassifier(
+            n_estimators=n_est, learning_rate=lr, num_leaves=15, min_child_samples=50,
+            subsample=0.8, subsample_freq=1, colsample_bytree=0.75, reg_alpha=2.0, reg_lambda=15.0,
+            n_jobs=4, force_row_wise=True, random_state=42, verbose=-1,
+        )
+        mdl.fit(X, y.astype(int))
+        return mdl
+
+    # Tweedie (p=1.3) beat L2 & Huber on all 5 continuous/count NFL props on 2022-2024 WF!
+    mdl = lgb.LGBMRegressor(
+        objective="tweedie", tweedie_variance_power=1.3,
+        n_estimators=n_est, learning_rate=lr, num_leaves=15, min_child_samples=45,
+        subsample=0.8, subsample_freq=1, colsample_bytree=0.75, reg_alpha=2.0, reg_lambda=15.0,
+        n_jobs=4, force_row_wise=True, random_state=42, verbose=-1,
+    )
+    mdl.fit(X, np.maximum(0.0, y))
+    return mdl
 
 
-def build_causal_nfl_player_features(
+def _fit_catboost(X: np.ndarray, y: np.ndarray, kind: str, *, fast: bool = False) -> Any:
+    from catboost import CatBoostClassifier, CatBoostRegressor
+
+    iters = 160 if fast else 350
+    lr = 0.045 if fast else 0.03
+    if kind == "binary":
+        mdl = CatBoostClassifier(
+            iterations=iters, learning_rate=lr, depth=5, l2_leaf_reg=12.0,
+            random_seed=42, verbose=0, thread_count=4,
+        )
+        mdl.fit(X, y.astype(int))
+        return mdl
+    mdl = CatBoostRegressor(
+        iterations=iters, learning_rate=lr, depth=5, l2_leaf_reg=12.0,
+        loss_function="RMSE", random_seed=42, verbose=0, thread_count=4,
+    )
+    mdl.fit(X, np.maximum(0.0, y))
+    return mdl
+
+
+def _prop_filter(df: pd.DataFrame, prop: str) -> pd.DataFrame:
+    spec = PROP_SPECS[prop]
+    sub = df[
+        df["position"].isin(spec["positions"])
+        & (df["n_prev_games"] >= spec["min_prev_games"])
+    ]
+    if prop in ("passing_yards", "passing_tds"):
+        return sub[sub["att_ewma_fast"] >= 10.0].copy()
+    if prop == "rushing_yards":
+        return sub[sub["carry_ewma_fast"] >= 4.0].copy()
+    if prop in ("receiving_yards", "receptions"):
+        return sub[sub["tshare_ewma_fast"] >= 0.08].copy()
+    return sub[
+        (sub["snap_ewma_fast"] >= 0.25)
+        | (sub["carry_ewma_fast"] >= 4.0)
+        | (sub["tshare_ewma_fast"] >= 0.08)
+    ].copy()
+
+
+def _prop_feature_cols(prop: str) -> tuple[str, ...]:
+    return (f"{prop}_fast", f"{prop}_slow", *SHARED_CONTEXT_COLS)
+
+
+def _prop_feature_matrix(df: pd.DataFrame, prop: str) -> np.ndarray:
+    opp_col = {
+        "passing_yards": "opp_pass_allow",
+        "passing_tds": "opp_pass_td_allow",
+        "rushing_yards": "opp_rush_allow",
+        "receiving_yards": "opp_rec_allow",
+        "receptions": "opp_rec_allow",
+        "anytime_td": "opp_td_allow",
+    }[prop]
+    cols = [
+        f"{prop}_fast",
+        f"{prop}_slow",
+        *(opp_col if c == "opp_allow_ewma" else c for c in SHARED_CONTEXT_COLS),
+    ]
+    return df[cols].to_numpy(dtype=np.float64)
+
+
+def _extract_player_feature_dict(
+    *,
+    game_id: str,
+    season: int,
+    week: int,
+    gameday_dt: pd.Timestamp,
+    day_ord: float,
+    pid: str,
+    player_name: str,
+    pos: str,
+    team_raw: str,
+    opp_raw: str,
+    tm: str,
+    opp: str,
+    team_qb_id: str,
+    is_home: float,
+    is_dome: float,
+    outdoor_wind: float,
+    wind_excess: float,
+    outdoor_cold: float,
+    rest_diff: float,
+    script_total: float,
+    script_team_pts: float,
+    script_team_spread: float,
+    opp_ridge_pass_def: float,
+    opp_ridge_rush_def: float,
+    opp_ridge_pts_def: float,
+    p_state: dict[str, dict[str, Any]],
+    opp_pass: dict[str, _ScalarEWMA],
+    opp_ptd: dict[str, _ScalarEWMA],
+    opp_rush: dict[str, _ScalarEWMA],
+    opp_rec: dict[str, _ScalarEWMA],
+    opp_td: dict[str, _ScalarEWMA],
+    tm_proe: dict[str, _ScalarEWMA],
+    tm_plays: dict[str, _ScalarEWMA],
+    tm_rz_tr: dict[str, _ScalarEWMA],
+    opp_sack: dict[str, _ScalarEWMA],
+    qb_epa_st: dict[str, _ScalarEWMA],
+    tm_qb_cnt: dict[tuple[int, str], Counter],
+    out_by_swt: dict[tuple[int, int, str], set[str]],
+    self_inj: dict[tuple[int, int, str], tuple[float, float, float]],
+    bio_birth: dict[str, pd.Timestamp],
+    bio_rookie: dict[str, int],
+    bio_draft: dict[str, float],
+    pk_f: float,
+    pk_s: float,
+) -> dict[str, Any]:
+    st = p_state.get(pid)
+    pp = POS_PRIORS[pos]
+    if st is None:
+        n_prev = 0
+        snap_f = snap_s = 0.40
+        tsh_f = tsh_s = 0.10
+        wopr_v = 0.15; ay_sh = 0.12
+        car_f = car_s = 6.0 if pos == "RB" else 1.0
+        att_f = att_s = 30.0 if pos == "QB" else 0.0
+        py_f = py_s = pp["passing_yards"]
+        ptd_f = ptd_s = pp["passing_tds"]
+        ry_f = ry_s = pp["rushing_yards"]
+        rcy_f = rcy_s = pp["receiving_yards"]
+        rec_f = rec_s = pp["receptions"]
+        td_f = td_s = pp["anytime_td"]
+        rz_sh = 0.14 if pos == "RB" else (0.11 if pos in ("WR", "TE") else 0.04)
+        i10_sh = 0.15 if pos == "RB" else (0.10 if pos in ("WR", "TE") else 0.04)
+        gl_sh = 0.18 if pos == "RB" else (0.08 if pos in ("WR", "TE") else 0.05)
+        rz_tgt = 0.6 if pos in ("WR", "TE") else 0.2
+        rz_car = 1.2 if pos == "RB" else 0.2
+        rz_pa = 3.8 if pos == "QB" else 0.0
+        adot_v = 8.5 if pos == "WR" else (6.5 if pos == "TE" else 1.5)
+        deep_v = 1.0 if pos == "WR" else 0.3
+        yac_r = 4.5; catch_r = 0.66; ypc_v = 4.2; ypt_v = 7.4; ypa_v = 6.9
+        pepa_v = 0.0; cpoe_v = 0.0; scram_v = 1.5 if pos == "QB" else 0.0; dcar_v = 6.0 if pos == "RB" else 0.5
+        n_sep = 2.9; n_yac = 0.0; n_ryoe = 0.0; n_ttt = 2.75
+    else:
+        n_prev = st["n"]
+        snap_f = st["snap_f"].get(0.40, pk_f); snap_s = st["snap_s"].get(0.40, pk_s)
+        tsh_f = st["tsh_f"].get(0.10, pk_f); tsh_s = st["tsh_s"].get(0.10, pk_s)
+        wopr_v = st["wopr"].get(0.15, pk_f); ay_sh = st["ay_sh"].get(0.12, pk_f)
+        car_p = 6.0 if pos == "RB" else 1.0
+        car_f = st["car_f"].get(car_p, pk_f); car_s = st["car_s"].get(car_p, pk_s)
+        att_p = 30.0 if pos == "QB" else 0.0
+        att_f = st["att_f"].get(att_p, pk_f); att_s = st["att_s"].get(att_p, pk_s)
+        py_f = st["py_f"].get(pp["passing_yards"], pk_f); py_s = st["py_s"].get(pp["passing_yards"], pk_s)
+        ptd_f = st["ptd_f"].get(pp["passing_tds"], pk_f); ptd_s = st["ptd_s"].get(pp["passing_tds"], pk_s)
+        ry_f = st["ry_f"].get(pp["rushing_yards"], pk_f); ry_s = st["ry_s"].get(pp["rushing_yards"], pk_s)
+        rcy_f = st["rcy_f"].get(pp["receiving_yards"], pk_f); rcy_s = st["rcy_s"].get(pp["receiving_yards"], pk_s)
+        rec_f = st["rec_f"].get(pp["receptions"], pk_f); rec_s = st["rec_s"].get(pp["receptions"], pk_s)
+        td_f = st["td_f"].get(pp["anytime_td"], pk_f); td_s = st["td_s"].get(pp["anytime_td"], pk_s)
+        rz_sh = st["rz_sh"].get(0.12, 4.0)
+        i10_sh = st["i10_sh"].get(0.11, 4.0)
+        gl_sh = st["gl_sh"].get(0.10, 4.0)
+        rz_tgt = st["rz_tgt"].get(0.5, 3.0)
+        rz_car = st["rz_car"].get(0.8 if pos == "RB" else 0.1, 3.0)
+        rz_pa = st["rz_pa"].get(3.8 if pos == "QB" else 0.0, 3.0)
+        adot_v = st["adot"].get(8.0 if pos == "WR" else 5.0, 3.0)
+        deep_v = st["deep_tgt"].get(0.8 if pos == "WR" else 0.2, 3.0)
+        yac_r = st["yac_r"].get(4.5, 4.0)
+        catch_r = st["catch_r"].get(0.66, 4.0)
+        ypc_v = st["ypc"].get(4.2, 4.0)
+        ypt_v = st["ypt"].get(7.4, 4.0)
+        ypa_v = st["ypa"].get(6.9, 4.0)
+        pepa_v = st["pepa"].get(0.0, 4.0)
+        cpoe_v = st["cpoe"].get(0.0, 4.0)
+        scram_v = st["scram"].get(1.5 if pos == "QB" else 0.0, 3.0)
+        dcar_v = st["dcar"].get(6.0 if pos == "RB" else 0.5, 3.0)
+        n_sep = st["n_sep"].get(2.9, 4.0)
+        n_yac = st["n_yac"].get(0.0, 4.0)
+        n_ryoe = st["n_ryoe"].get(0.0, 4.0)
+        n_ttt = st["n_ttt"].get(2.75, 4.0)
+
+    out_pids = out_by_swt.get((season, week, tm), set())
+    miss_ts = 0.0
+    miss_cr = 0.0
+    for op in out_pids:
+        if op == pid:
+            continue
+        ost = p_state.get(op)
+        if ost is not None and (day_ord - ost["last_ord"]) <= 35.0:
+            miss_ts += ost["tsh_f"].get(0.0, 2.0)
+            miss_cr += ost["car_f"].get(0.0, 2.0)
+
+    s_q, s_lim, s_dnp = self_inj.get((season, week, pid), (0.0, 0.0, 0.0))
+
+    cnt = tm_qb_cnt[(season, tm)]
+    tqb = team_qb_id or (cnt.most_common(1)[0][0] if cnt else "")
+    tqb_epa = qb_epa_st[tqb].get(-0.07, 4.0) if tqb else -0.07
+    tqb_bk = 1.0 if (cnt and cnt.most_common(1)[0][1] >= 3 and tqb and tqb != cnt.most_common(1)[0][0]) else 0.0
+
+    bd = bio_birth.get(pid)
+    age_v = float((gameday_dt - bd).days / 365.25) if bd is not None else 25.5
+    yexp = float(max(0, season - bio_rookie[pid])) if pid in bio_rookie else 3.0
+    dped = bio_draft.get(pid, 0.18)
+
+    return {
+        "game_id": game_id,
+        "season": season,
+        "week": week,
+        "gameday_dt": gameday_dt,
+        "player_id": pid,
+        "player_name": player_name,
+        "position": pos,
+        "team": team_raw,
+        "opponent_team": opp_raw,
+        "n_prev_games": n_prev,
+        "n_prev_log": math.log1p(n_prev),
+        "snap_ewma_fast": snap_f,
+        "snap_ewma_slow": snap_s,
+        "tshare_ewma_fast": tsh_f,
+        "tshare_ewma_slow": tsh_s,
+        "tshare_ewma": tsh_f,
+        "wopr_ewma": wopr_v,
+        "air_yards_share_ewma": ay_sh,
+        "carry_ewma_fast": car_f,
+        "carry_ewma_slow": car_s,
+        "carry_ewma": car_f,
+        "att_ewma_fast": att_f,
+        "att_ewma_slow": att_s,
+        "att_ewma": att_f,
+        "td_ewma_fast": td_f,
+        "td_ewma_slow": td_s,
+        "rz_touch_share_ewma": rz_sh,
+        "i10_touch_share_ewma": i10_sh,
+        "gl_touch_share_ewma": gl_sh,
+        "rz_targets_ewma": rz_tgt,
+        "rz_carries_ewma": rz_car,
+        "rz_pass_att_ewma": rz_pa,
+        "rec_adot_ewma": adot_v,
+        "deep_tgt_ewma": deep_v,
+        "yac_per_rec_ewma": yac_r,
+        "catch_rate_ewma": catch_r,
+        "ypc_ewma": ypc_v,
+        "ypt_ewma": ypt_v,
+        "ypa_ewma": ypa_v,
+        "pass_epa_att_ewma": pepa_v,
+        "cpoe_ewma": cpoe_v,
+        "qb_scrambles_ewma": scram_v,
+        "designed_carries_ewma": dcar_v,
+        "ngs_sep_ewma": n_sep,
+        "ngs_yac_oe_ewma": n_yac,
+        "ngs_ryoe_ewma": n_ryoe,
+        "ngs_ttt_ewma": n_ttt,
+        "player_age": age_v,
+        "years_exp": yexp,
+        "draft_pedigree": dped,
+        "pos_is_qb": 1.0 if pos == "QB" else 0.0,
+        "pos_is_rb": 1.0 if pos == "RB" else 0.0,
+        "pos_is_wr": 1.0 if pos == "WR" else 0.0,
+        "pos_is_te": 1.0 if pos == "TE" else 0.0,
+        "missing_team_tshare_recent": min(0.65, miss_ts),
+        "missing_team_carries_recent": min(25.0, miss_cr),
+        "missing_team_tshare": min(0.65, miss_ts),
+        "missing_team_carries": min(25.0, miss_cr),
+        "self_questionable": s_q,
+        "self_limited": s_lim,
+        "self_dnp": s_dnp,
+        "team_qb_epa": tqb_epa,
+        "team_qb_is_backup": tqb_bk,
+        "tm_proe_ewma": tm_proe[tm].get(0.0, 4.0),
+        "tm_plays_ewma": tm_plays[tm].get(62.0, 4.0),
+        "tm_rz_trips_ewma": tm_rz_tr[tm].get(3.0, 4.0),
+        "opp_plays_ewma": tm_plays[opp].get(62.0, 4.0),
+        "opp_def_sack_ewma": opp_sack[opp].get(0.065, 4.0),
+        "opp_ridge_pass_def": opp_ridge_pass_def,
+        "opp_ridge_rush_def": opp_ridge_rush_def,
+        "opp_ridge_pts_def": opp_ridge_pts_def,
+        "opp_pass_allow": opp_pass[opp].get(225.0, 5.0),
+        "opp_pass_td_allow": opp_ptd[opp].get(1.45, 5.0),
+        "opp_rush_allow": opp_rush[opp].get(112.0, 5.0),
+        "opp_rec_allow": opp_rec[opp].get(235.0, 5.0),
+        "opp_td_allow": opp_td[opp].get(2.2, 5.0),
+        "script_total": script_total,
+        "script_team_pts": script_team_pts,
+        "script_team_spread": script_team_spread,
+        "is_home": is_home,
+        "is_dome": is_dome,
+        "outdoor_wind": outdoor_wind,
+        "wind_excess": wind_excess,
+        "outdoor_cold": outdoor_cold,
+        "rest_diff": rest_diff,
+        "passing_yards_fast": py_f, "passing_yards_slow": py_s,
+        "passing_tds_fast": ptd_f, "passing_tds_slow": ptd_s,
+        "rushing_yards_fast": ry_f, "rushing_yards_slow": ry_s,
+        "receiving_yards_fast": rcy_f, "receiving_yards_slow": rcy_s,
+        "receptions_fast": rec_f, "receptions_slow": rec_s,
+        "anytime_td_fast": td_f, "anytime_td_slow": td_s,
+    }
+
+
+def _build_causal_state_and_features(
     player_week: pd.DataFrame,
     games: pd.DataFrame,
     snap_counts: pd.DataFrame | None = None,
     injuries: pd.DataFrame | None = None,
     config: NFLPropConfig | None = None,
-) -> pd.DataFrame:
-    """Construct strictly causal pre-game NFL player-week feature table (gameday < current_gameday)."""
+    *,
+    pbp_player_game: pd.DataFrame | None = None,
+    pbp_team_game: pd.DataFrame | None = None,
+    ridge_ratings: pd.DataFrame | None = None,
+    match_script_df: pd.DataFrame | None = None,
+    players_bio: pd.DataFrame | None = None,
+    ngs_passing: pd.DataFrame | None = None,
+    ngs_rushing: pd.DataFrame | None = None,
+    ngs_receiving: pd.DataFrame | None = None,
+    return_state: bool = False,
+) -> pd.DataFrame | tuple[pd.DataFrame, dict[str, Any]]:
     cfg = config or NFLPropConfig()
+    team_map = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
 
     g = games.copy()
     g["gameday_dt"] = pd.to_datetime(g["gameday"]).dt.normalize()
     g = g[g["gameday_dt"].notna()].copy()
-    g["is_dome"] = g["roof"].astype(str).str.lower().isin(["dome", "closed"]).astype(float)
+    g["h_canon"] = g["home_team"].astype(str).replace(team_map)
+    g["a_canon"] = g["away_team"].astype(str).replace(team_map)
+    g["is_dome"] = [1.0 if is_stadium_enclosed(rf, ht) else 0.0 for rf, ht in zip(g["roof"], g["h_canon"])]
     wind_raw = pd.to_numeric(g["wind"], errors="coerce").fillna(6.0)
-    temp_raw = pd.to_numeric(g["temp"], errors="coerce").fillna(65.0)
+    temp_raw = pd.to_numeric(g["temp"], errors="coerce").fillna(62.0)
     g["outdoor_wind"] = np.where(g["is_dome"] > 0.5, 0.0, np.clip(wind_raw, 0.0, 35.0))
-    g["outdoor_cold"] = np.where(g["is_dome"] > 0.5, 0.0, np.maximum(0.0, 45.0 - temp_raw))
-    g["total_line_f"] = pd.to_numeric(g["total_line"], errors="coerce").fillna(44.5)
-    # nflverse spread_line > 0 means home team is favored by spread_line points
-    g["spread_line_f"] = pd.to_numeric(g["spread_line"], errors="coerce").fillna(0.0)
+    g["wind_excess"] = np.maximum(0.0, g["outdoor_wind"] - 10.0)
+    g["outdoor_cold"] = np.where(g["is_dome"] > 0.5, 0.0, np.maximum(0.0, 40.0 - temp_raw))
     g["home_rest_f"] = pd.to_numeric(g["home_rest"], errors="coerce").fillna(7.0)
     g["away_rest_f"] = pd.to_numeric(g["away_rest"], errors="coerce").fillna(7.0)
 
+    if cfg.script_source == "market":
+        g["script_tot_raw"] = pd.to_numeric(g["total_line"], errors="coerce").fillna(44.5)
+        g["script_spr_raw"] = pd.to_numeric(g["spread_line"], errors="coerce").fillna(0.0)
+    elif cfg.script_source == "model" and match_script_df is not None and not match_script_df.empty:
+        ms = match_script_df[["game_id", "pred_total", "pred_margin"]].drop_duplicates("game_id")
+        g = g.merge(ms, on="game_id", how="left")
+        g["script_tot_raw"] = pd.to_numeric(g["pred_total"], errors="coerce").fillna(44.5)
+        g["script_spr_raw"] = pd.to_numeric(g["pred_margin"], errors="coerce").fillna(0.0)
+    else:
+        g["script_tot_raw"] = 44.5
+        g["script_spr_raw"] = 0.0
+
+    if ridge_ratings is not None and not ridge_ratings.empty:
+        rr_cols = [
+            "game_id",
+            "h_ridge_pass_def_fast", "a_ridge_pass_def_fast",
+            "h_ridge_rush_def_fast", "a_ridge_rush_def_fast",
+            "h_ridge_pts_def_fast", "a_ridge_pts_def_fast",
+            "ridge_total_fast", "ridge_mgn_diff_fast",
+        ]
+        avail_rr = [c for c in rr_cols if c in ridge_ratings.columns]
+        g = g.merge(ridge_ratings[avail_rr].drop_duplicates("game_id"), on="game_id", how="left")
+        if cfg.script_source == "model" and (match_script_df is None or match_script_df.empty):
+            if "ridge_total_fast" in g.columns:
+                g["script_tot_raw"] = g["ridge_total_fast"].fillna(44.5)
+            if "ridge_mgn_diff_fast" in g.columns:
+                g["script_spr_raw"] = g["ridge_mgn_diff_fast"].fillna(0.0)
+
+    for rc in (
+        "h_ridge_pass_def_fast", "a_ridge_pass_def_fast",
+        "h_ridge_rush_def_fast", "a_ridge_rush_def_fast",
+        "h_ridge_pts_def_fast", "a_ridge_pts_def_fast",
+    ):
+        g[rc] = g[rc].fillna(0.0) if rc in g.columns else 0.0
+
     g_cols = [
-        "game_id", "season", "week", "gameday_dt", "home_team", "away_team",
-        "is_dome", "outdoor_wind", "outdoor_cold", "total_line_f", "spread_line_f",
-        "home_rest_f", "away_rest_f",
+        "game_id", "season", "week", "gameday_dt", "home_team", "away_team", "h_canon", "a_canon",
+        "home_qb_id", "away_qb_id", "is_dome", "outdoor_wind", "wind_excess", "outdoor_cold",
+        "script_tot_raw", "script_spr_raw", "home_rest_f", "away_rest_f",
+        "h_ridge_pass_def_fast", "a_ridge_pass_def_fast",
+        "h_ridge_rush_def_fast", "a_ridge_rush_def_fast",
+        "h_ridge_pts_def_fast", "a_ridge_pts_def_fast",
     ]
-    g_sub = g[g_cols].drop_duplicates("game_id")
+    g_sub = g[[c for c in g_cols if c in g.columns]].drop_duplicates("game_id")
 
     pw = player_week.copy()
     pw = pw[pw["position"].isin(["QB", "RB", "WR", "TE"])].copy()
+    pw["team_canon"] = pw["team"].astype(str).replace(team_map)
+    pw["opp_canon"] = pw["opponent_team"].astype(str).replace(team_map)
     for c in (
-        "passing_yards", "rushing_yards", "receiving_yards", "receptions", "targets",
-        "carries", "attempts", "rushing_tds", "receiving_tds", "target_share", "wopr",
+        "passing_yards", "passing_tds", "rushing_yards", "receiving_yards", "receptions", "targets",
+        "carries", "attempts", "completions", "sacks_suffered", "rushing_tds", "receiving_tds",
+        "target_share", "air_yards_share", "wopr", "passing_epa", "rushing_epa", "passing_cpoe",
+        "receiving_yards_after_catch", "receiving_air_yards",
     ):
         pw[c] = pd.to_numeric(pw[c], errors="coerce").fillna(0.0) if c in pw.columns else 0.0
     pw["anytime_td"] = ((pw["rushing_tds"] + pw["receiving_tds"]) >= 1.0).astype(float)
 
-    # Merge exact game context on (season, week, team) or game_id
     if "game_id" in pw.columns and pw["game_id"].notna().any():
         df = pw.merge(g_sub, on=["game_id", "season", "week"], how="inner")
     else:
@@ -179,14 +704,22 @@ def build_causal_nfl_player_features(
         g_a = g_sub.assign(team=g_sub["away_team"])
         df = pw.merge(pd.concat([g_h, g_a], ignore_index=True), on=["season", "week", "team"], how="inner")
 
-    df["is_home"] = (df["team"] == df["home_team"]).astype(float)
-    df["team_spread"] = np.where(df["is_home"] > 0.5, df["spread_line_f"], -df["spread_line_f"])
-    df["team_implied_pts"] = 0.5 * df["total_line_f"] + 0.5 * df["team_spread"]
+    df["is_home"] = (df["team_canon"] == df["h_canon"]).astype(float)
+    df["script_team_spread"] = np.where(df["is_home"] > 0.5, df["script_spr_raw"], -df["script_spr_raw"])
+    df["script_total"] = df["script_tot_raw"]
+    df["script_team_pts"] = 0.5 * df["script_total"] + 0.5 * df["script_team_spread"]
     df["rest_diff"] = np.where(
         df["is_home"] > 0.5, df["home_rest_f"] - df["away_rest_f"], df["away_rest_f"] - df["home_rest_f"]
     )
+    df["opp_ridge_pass_def"] = np.where(df["is_home"] > 0.5, df["a_ridge_pass_def_fast"], df["h_ridge_pass_def_fast"])
+    df["opp_ridge_rush_def"] = np.where(df["is_home"] > 0.5, df["a_ridge_rush_def_fast"], df["h_ridge_rush_def_fast"])
+    df["opp_ridge_pts_def"] = np.where(df["is_home"] > 0.5, df["a_ridge_pts_def_fast"], df["h_ridge_pts_def_fast"])
+    df["team_qb_id"] = np.where(
+        df["is_home"] > 0.5,
+        df["home_qb_id"].fillna("").astype(str),
+        df["away_qb_id"].fillna("").astype(str),
+    )
 
-    # Merge snap_counts (offense_pct)
     if snap_counts is not None and not snap_counts.empty and "gsis_id" in snap_counts.columns:
         sc = snap_counts[["game_id", "gsis_id", "offense_pct"]].dropna(subset=["gsis_id"]).copy()
         sc["offense_pct"] = pd.to_numeric(sc["offense_pct"], errors="coerce").fillna(0.0)
@@ -196,215 +729,490 @@ def build_causal_nfl_player_features(
     else:
         df["offense_pct"] = 0.0
 
-    # Pre-index weekly OUT injuries by (season, week, team) -> set of out player_ids
+    pbp_p_cols = [
+        "rz_targets", "rz_carries", "rz_pass_att", "rz_touch_share", "i10_touch_share",
+        "gl_touch_share", "deep_targets", "rec_adot", "qb_scrambles", "designed_carries",
+    ]
+    if pbp_player_game is not None and not pbp_player_game.empty:
+        avail_pp = [c for c in pbp_p_cols if c in pbp_player_game.columns]
+        pp_sub = pbp_player_game[["game_id", "player_id", *avail_pp]].drop_duplicates(["game_id", "player_id"])
+        df = df.merge(pp_sub, on=["game_id", "player_id"], how="left")
+    for c in pbp_p_cols:
+        if c not in df.columns:
+            df[c] = np.nan
+
+    for c in ("ngs_sep", "ngs_yac_oe", "ngs_ryoe", "ngs_ttt"):
+        df[c] = np.nan
+    if ngs_receiving is not None and not ngs_receiving.empty:
+        nr = ngs_receiving[ngs_receiving["week"] >= 1][
+            ["season", "week", "player_gsis_id", "avg_separation", "avg_yac_above_expectation"]
+        ].dropna(subset=["player_gsis_id"]).drop_duplicates(["season", "week", "player_gsis_id"])
+        nr = nr.rename(columns={"player_gsis_id": "player_id", "avg_separation": "_sep", "avg_yac_above_expectation": "_yac_oe"})
+        df = df.merge(nr, on=["season", "week", "player_id"], how="left")
+        df["ngs_sep"] = pd.to_numeric(df.pop("_sep"), errors="coerce")
+        df["ngs_yac_oe"] = pd.to_numeric(df.pop("_yac_oe"), errors="coerce")
+    if ngs_rushing is not None and not ngs_rushing.empty:
+        nru = ngs_rushing[ngs_rushing["week"] >= 1][
+            ["season", "week", "player_gsis_id", "rush_yards_over_expected_per_att"]
+        ].dropna(subset=["player_gsis_id"]).drop_duplicates(["season", "week", "player_gsis_id"])
+        nru = nru.rename(columns={"player_gsis_id": "player_id", "rush_yards_over_expected_per_att": "_ryoe"})
+        df = df.merge(nru, on=["season", "week", "player_id"], how="left")
+        df["ngs_ryoe"] = pd.to_numeric(df.pop("_ryoe"), errors="coerce")
+    if ngs_passing is not None and not ngs_passing.empty:
+        npa = ngs_passing[ngs_passing["week"] >= 1][
+            ["season", "week", "player_gsis_id", "avg_time_to_throw"]
+        ].dropna(subset=["player_gsis_id"]).drop_duplicates(["season", "week", "player_gsis_id"])
+        npa = npa.rename(columns={"player_gsis_id": "player_id", "avg_time_to_throw": "_ttt"})
+        df = df.merge(npa, on=["season", "week", "player_id"], how="left")
+        df["ngs_ttt"] = pd.to_numeric(df.pop("_ttt"), errors="coerce")
+
+    bio_birth: dict[str, pd.Timestamp] = {}
+    bio_rookie: dict[str, int] = {}
+    bio_draft: dict[str, float] = {}
+    if players_bio is not None and not players_bio.empty and "gsis_id" in players_bio.columns:
+        pb = players_bio[["gsis_id", "birth_date", "rookie_season", "draft_pick"]].dropna(subset=["gsis_id"]).drop_duplicates("gsis_id")
+        for gid, bd, rkv, dpv in zip(
+            pb["gsis_id"],
+            pd.to_datetime(pb["birth_date"], errors="coerce"),
+            pd.to_numeric(pb["rookie_season"], errors="coerce"),
+            pd.to_numeric(pb["draft_pick"], errors="coerce"),
+        ):
+            sg = str(gid)
+            if pd.notna(bd): bio_birth[sg] = bd
+            if pd.notna(rkv): bio_rookie[sg] = int(rkv)
+            if pd.notna(dpv) and dpv > 0: bio_draft[sg] = float(1.0 / math.log(dpv + 2.0))
+
+    pbp_tm_map: dict[tuple[str, str], tuple[float, float, float, float]] = {}
+    if pbp_team_game is not None and not pbp_team_game.empty:
+        pt = pbp_team_game.copy()
+        pt["team_canon"] = pt["team"].astype(str).replace(team_map)
+        for r in pt.itertuples(index=False):
+            pbp_tm_map[(str(r.game_id), str(r.team_canon))] = (
+                float(r.off_proe) if pd.notna(getattr(r, "off_proe", np.nan)) else 0.0,
+                float(getattr(r, "off_plays", 62.0) or 62.0),
+                float(getattr(r, "rz_trips", 3.0) or 3.0),
+                float(getattr(r, "def_sack_rate", 0.065) or 0.065),
+            )
+
     out_by_swt: dict[tuple[int, int, str], set[str]] = defaultdict(set)
+    self_inj: dict[tuple[int, int, str], tuple[float, float, float]] = {}
     if injuries is not None and not injuries.empty and {"season", "week", "team", "gsis_id", "report_status"}.issubset(injuries.columns):
-        inj_out = injuries[injuries["report_status"].astype(str).str.lower().isin(["out", "doubtful"])]
-        for s_v, w_v, t_v, gid in zip(inj_out["season"], inj_out["week"], inj_out["team"], inj_out["gsis_id"]):
-            if pd.notna(gid):
-                out_by_swt[(int(s_v), int(w_v), str(t_v))].add(str(gid))
+        inj = injuries.copy()
+        inj["team_canon"] = inj["team"].astype(str).replace(team_map)
+        rs = inj["report_status"].fillna("").astype(str).str.lower()
+        ps = inj["practice_status"].fillna("").astype(str).str.lower() if "practice_status" in inj.columns else pd.Series("", index=inj.index)
+        for s_v, w_v, t_v, gid, r_s, p_s in zip(inj["season"], inj["week"], inj["team_canon"], inj["gsis_id"], rs, ps):
+            if pd.isna(gid): continue
+            sg = str(gid); si, wi = int(s_v), int(w_v)
+            is_dnp = "did not participate" in p_s
+            is_lim = "limited" in p_s
+            if r_s in ("out", "doubtful") or (r_s == "questionable" and is_dnp):
+                out_by_swt[(si, wi, str(t_v))].add(sg)
+            if r_s == "questionable" or is_lim or is_dnp:
+                self_inj[(si, wi, sg)] = (1.0 if r_s == "questionable" else 0.0, 1.0 if is_lim else 0.0, 1.0 if is_dnp else 0.0)
 
     df = df.sort_values(["gameday_dt", "game_id", "player_id"]).reset_index(drop=True)
+    df["gameday_ord"] = (df["gameday_dt"] - pd.Timestamp("2000-01-01")).dt.days.to_numpy(dtype=np.float64)
 
-    # Strictly causal expanding states updated ONLY AFTER each gameday completes!
-    p_hist: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
-    opp_pass_hist: dict[str, list[float]] = defaultdict(list)
-    opp_rush_hist: dict[str, list[float]] = defaultdict(list)
-    opp_rec_hist: dict[str, list[float]] = defaultdict(list)
-    opp_td_hist: dict[str, list[float]] = defaultdict(list)
+    fast_hl, slow_hl = cfg.fast_hl, cfg.slow_hl
+    pk_f, pk_s = cfg.prior_k_fast, cfg.prior_k_slow
 
-    pos_priors = {
-        "QB": {"passing_yards": 225.0, "rushing_yards": 18.0, "receiving_yards": 0.0, "receptions": 0.0, "anytime_td": 0.14},
-        "RB": {"passing_yards": 0.0, "rushing_yards": 42.0, "receiving_yards": 16.0, "receptions": 2.0, "anytime_td": 0.34},
-        "WR": {"passing_yards": 0.0, "rushing_yards": 2.0, "receiving_yards": 40.0, "receptions": 3.1, "anytime_td": 0.24},
-        "TE": {"passing_yards": 0.0, "rushing_yards": 0.5, "receiving_yards": 28.0, "receptions": 2.5, "anytime_td": 0.20},
-    }
+    def _new_player_state() -> dict[str, Any]:
+        return {
+            "n": 0, "last_ord": -1e9, "last_team": "", "last_pos": "", "last_name": "",
+            "snap_f": _ScalarEWMA(fast_hl), "snap_s": _ScalarEWMA(slow_hl),
+            "tsh_f": _ScalarEWMA(fast_hl), "tsh_s": _ScalarEWMA(slow_hl),
+            "wopr": _ScalarEWMA(fast_hl), "ay_sh": _ScalarEWMA(fast_hl),
+            "car_f": _ScalarEWMA(fast_hl), "car_s": _ScalarEWMA(slow_hl),
+            "att_f": _ScalarEWMA(fast_hl), "att_s": _ScalarEWMA(slow_hl),
+            "py_f": _ScalarEWMA(fast_hl), "py_s": _ScalarEWMA(slow_hl),
+            "ptd_f": _ScalarEWMA(fast_hl), "ptd_s": _ScalarEWMA(slow_hl),
+            "ry_f": _ScalarEWMA(fast_hl), "ry_s": _ScalarEWMA(slow_hl),
+            "rcy_f": _ScalarEWMA(fast_hl), "rcy_s": _ScalarEWMA(slow_hl),
+            "rec_f": _ScalarEWMA(fast_hl), "rec_s": _ScalarEWMA(slow_hl),
+            "td_f": _ScalarEWMA(fast_hl), "td_s": _ScalarEWMA(slow_hl),
+            "rz_sh": _ScalarEWMA(8.0), "i10_sh": _ScalarEWMA(8.0), "gl_sh": _ScalarEWMA(8.0),
+            "rz_tgt": _ScalarEWMA(6.0), "rz_car": _ScalarEWMA(6.0), "rz_pa": _ScalarEWMA(6.0),
+            "adot": _ScalarEWMA(6.0), "deep_tgt": _ScalarEWMA(6.0),
+            "yac_r": _ScalarEWMA(8.0), "catch_r": _ScalarEWMA(8.0),
+            "ypc": _ScalarEWMA(8.0), "ypt": _ScalarEWMA(8.0), "ypa": _ScalarEWMA(8.0),
+            "pepa": _ScalarEWMA(8.0), "cpoe": _ScalarEWMA(10.0),
+            "scram": _ScalarEWMA(6.0), "dcar": _ScalarEWMA(6.0),
+            "n_sep": _ScalarEWMA(8.0), "n_yac": _ScalarEWMA(8.0),
+            "n_ryoe": _ScalarEWMA(8.0), "n_ttt": _ScalarEWMA(8.0),
+        }
 
-    # Track last causal target_share & carries per player for teammate-out redistribution
-    last_tshare: dict[str, float] = {}
-    last_carries: dict[str, float] = {}
+    p_state: dict[str, dict[str, Any]] = {}
+    opp_pass = defaultdict(lambda: _ScalarEWMA(10.0))
+    opp_ptd = defaultdict(lambda: _ScalarEWMA(10.0))
+    opp_rush = defaultdict(lambda: _ScalarEWMA(10.0))
+    opp_rec = defaultdict(lambda: _ScalarEWMA(10.0))
+    opp_td = defaultdict(lambda: _ScalarEWMA(10.0))
+    tm_proe = defaultdict(lambda: _ScalarEWMA(8.0))
+    tm_plays = defaultdict(lambda: _ScalarEWMA(8.0))
+    tm_rz_tr = defaultdict(lambda: _ScalarEWMA(8.0))
+    opp_sack = defaultdict(lambda: _ScalarEWMA(8.0))
+    qb_epa_st = defaultdict(lambda: _ScalarEWMA(14.0))
+    tm_qb_cnt: dict[tuple[int, str], Counter] = defaultdict(Counter)
 
     out_rows: list[dict[str, Any]] = []
-    for gday, day_grp in df.groupby("gameday_dt", sort=True):
-        # 1) Emit strictly causal pre-game features for every player on gday
+    for day_ord, day_grp in df.groupby("gameday_ord", sort=True):
         for r in day_grp.itertuples(index=False):
-            pid = str(r.player_id)
-            pos = str(r.position)
-            opp = str(r.opponent_team)
-            tm = str(r.team)
-            h = p_hist[pid]
-            n_prev = len(h["snap"])
+            rec = _extract_player_feature_dict(
+                game_id=str(r.game_id), season=int(r.season), week=int(r.week),
+                gameday_dt=r.gameday_dt, day_ord=float(day_ord),
+                pid=str(r.player_id),
+                player_name=str(getattr(r, "player_display_name", getattr(r, "player_name", r.player_id))),
+                pos=str(r.position), team_raw=str(r.team), opp_raw=str(r.opponent_team),
+                tm=str(r.team_canon), opp=str(r.opp_canon), team_qb_id=str(r.team_qb_id),
+                is_home=float(r.is_home), is_dome=float(r.is_dome),
+                outdoor_wind=float(r.outdoor_wind), wind_excess=float(r.wind_excess),
+                outdoor_cold=float(r.outdoor_cold), rest_diff=float(r.rest_diff),
+                script_total=float(r.script_total), script_team_pts=float(r.script_team_pts),
+                script_team_spread=float(r.script_team_spread),
+                opp_ridge_pass_def=float(r.opp_ridge_pass_def),
+                opp_ridge_rush_def=float(r.opp_ridge_rush_def),
+                opp_ridge_pts_def=float(r.opp_ridge_pts_def),
+                p_state=p_state, opp_pass=opp_pass, opp_ptd=opp_ptd, opp_rush=opp_rush,
+                opp_rec=opp_rec, opp_td=opp_td, tm_proe=tm_proe, tm_plays=tm_plays,
+                tm_rz_tr=tm_rz_tr, opp_sack=opp_sack, qb_epa_st=qb_epa_st,
+                tm_qb_cnt=tm_qb_cnt, out_by_swt=out_by_swt, self_inj=self_inj,
+                bio_birth=bio_birth, bio_rookie=bio_rookie, bio_draft=bio_draft,
+                pk_f=pk_f, pk_s=pk_s,
+            )
+            rec["passing_yards"] = float(r.passing_yards)
+            rec["passing_tds"] = float(r.passing_tds)
+            rec["rushing_yards"] = float(r.rushing_yards)
+            rec["receiving_yards"] = float(r.receiving_yards)
+            rec["receptions"] = float(r.receptions)
+            rec["anytime_td"] = float(r.anytime_td)
+            out_rows.append(rec)
 
-            # Teammate-out usage redistribution (strictly from pre-game OUT report + prior player usage!)
-            out_pids = out_by_swt.get((int(r.season), int(r.week), tm), set())
-            miss_ts = sum(last_tshare.get(op, 0.0) for op in out_pids if op != pid)
-            miss_cr = sum(last_carries.get(op, 0.0) for op in out_pids if op != pid)
-
-            snap_f = _ewma(h["snap"], cfg.fast_hl, 0.40, cfg.prior_k_fast)
-            snap_s = _ewma(h["snap"], cfg.slow_hl, 0.40, cfg.prior_k_slow)
-            tsh = _ewma(h["tshare"], cfg.fast_hl, 0.10, cfg.prior_k_fast)
-            wopr = _ewma(h["wopr"], cfg.fast_hl, 0.15, cfg.prior_k_fast)
-            car = _ewma(h["carries"], cfg.fast_hl, 6.0 if pos == "RB" else 1.0, cfg.prior_k_fast)
-            att = _ewma(h["attempts"], cfg.fast_hl, 30.0 if pos == "QB" else 0.0, cfg.prior_k_fast)
-            td_e = _ewma(h["td"], cfg.slow_hl, pos_priors[pos]["anytime_td"], cfg.prior_k_slow)
-
-            opp_pass = _ewma(opp_pass_hist[opp], 10.0, 225.0, 5.0)
-            opp_rush = _ewma(opp_rush_hist[opp], 10.0, 112.0, 5.0)
-            opp_rec = _ewma(opp_rec_hist[opp], 10.0, 235.0, 5.0)
-            opp_td = _ewma(opp_td_hist[opp], 10.0, 2.2, 5.0)
-
-            base_rec = {
-                "game_id": r.game_id,
-                "season": int(r.season),
-                "week": int(r.week),
-                "gameday_dt": r.gameday_dt,
-                "player_id": pid,
-                "player_name": str(getattr(r, "player_display_name", getattr(r, "player_name", pid))),
-                "position": pos,
-                "team": tm,
-                "opponent_team": opp,
-                "n_prev_games": n_prev,
-                "snap_ewma_fast": snap_f,
-                "snap_ewma_slow": snap_s,
-                "tshare_ewma": tsh,
-                "wopr_ewma": wopr,
-                "carry_ewma": car,
-                "att_ewma": att,
-                "td_ewma": td_e,
-                "missing_team_tshare": min(0.65, miss_ts),
-                "missing_team_carries": min(25.0, miss_cr),
-                "vegas_total": float(r.total_line_f),
-                "team_implied_pts": float(r.team_implied_pts),
-                "team_spread": float(r.team_spread),
-                "is_home": float(r.is_home),
-                "is_dome": float(r.is_dome),
-                "outdoor_wind": float(r.outdoor_wind),
-                "outdoor_cold": float(r.outdoor_cold),
-                "rest_diff": float(r.rest_diff),
-                "opp_pass_allow": opp_pass,
-                "opp_rush_allow": opp_rush,
-                "opp_rec_allow": opp_rec,
-                "opp_td_allow": opp_td,
-                # Per-stat causal EWMA baselines + actual targets
-                "passing_yards_fast": _ewma(h["passing_yards"], cfg.fast_hl, pos_priors[pos]["passing_yards"], cfg.prior_k_fast),
-                "passing_yards_slow": _ewma(h["passing_yards"], cfg.slow_hl, pos_priors[pos]["passing_yards"], cfg.prior_k_slow),
-                "rushing_yards_fast": _ewma(h["rushing_yards"], cfg.fast_hl, pos_priors[pos]["rushing_yards"], cfg.prior_k_fast),
-                "rushing_yards_slow": _ewma(h["rushing_yards"], cfg.slow_hl, pos_priors[pos]["rushing_yards"], cfg.prior_k_slow),
-                "receiving_yards_fast": _ewma(h["receiving_yards"], cfg.fast_hl, pos_priors[pos]["receiving_yards"], cfg.prior_k_fast),
-                "receiving_yards_slow": _ewma(h["receiving_yards"], cfg.slow_hl, pos_priors[pos]["receiving_yards"], cfg.prior_k_slow),
-                "receptions_fast": _ewma(h["receptions"], cfg.fast_hl, pos_priors[pos]["receptions"], cfg.prior_k_fast),
-                "receptions_slow": _ewma(h["receptions"], cfg.slow_hl, pos_priors[pos]["receptions"], cfg.prior_k_slow),
-                "anytime_td_fast": _ewma(h["td"], cfg.fast_hl, pos_priors[pos]["anytime_td"], cfg.prior_k_fast),
-                "anytime_td_slow": td_e,
-                "passing_yards": float(r.passing_yards),
-                "rushing_yards": float(r.rushing_yards),
-                "receiving_yards": float(r.receiving_yards),
-                "receptions": float(r.receptions),
-                "anytime_td": float(r.anytime_td),
-            }
-            out_rows.append(base_rec)
-
-        # 2) Update strictly causal states ONLY AFTER gday finishes
-        # Team-game opponent defense totals
-        opp_pass_g: dict[tuple[str, str], float] = defaultdict(float)
-        opp_rush_g: dict[tuple[str, str], float] = defaultdict(float)
-        opp_rec_g: dict[tuple[str, str], float] = defaultdict(float)
+        opp_p_g: dict[tuple[str, str], float] = defaultdict(float)
+        opp_ptd_g: dict[tuple[str, str], float] = defaultdict(float)
+        opp_ru_g: dict[tuple[str, str], float] = defaultdict(float)
+        opp_rc_g: dict[tuple[str, str], float] = defaultdict(float)
         opp_td_g: dict[tuple[str, str], float] = defaultdict(float)
+        seen_tm_games: set[tuple[str, str, int, str]] = set()
+
         for r in day_grp.itertuples(index=False):
             pid = str(r.player_id)
-            h = p_hist[pid]
-            h["snap"].append(float(r.offense_pct))
-            h["tshare"].append(float(r.target_share))
-            h["wopr"].append(float(r.wopr))
-            h["carries"].append(float(r.carries))
-            h["attempts"].append(float(r.attempts))
-            h["passing_yards"].append(float(r.passing_yards))
-            h["rushing_yards"].append(float(r.rushing_yards))
-            h["receiving_yards"].append(float(r.receiving_yards))
-            h["receptions"].append(float(r.receptions))
-            h["td"].append(float(r.anytime_td))
-            last_tshare[pid] = _ewma(h["tshare"], cfg.fast_hl, 0.0, 2.0)
-            last_carries[pid] = _ewma(h["carries"], cfg.fast_hl, 0.0, 2.0)
-            gk = (str(r.game_id), str(r.opponent_team))
-            opp_pass_g[gk] += float(r.passing_yards)
-            opp_rush_g[gk] += float(r.rushing_yards)
-            opp_rec_g[gk] += float(r.receiving_yards)
+            st = p_state.get(pid)
+            if st is None:
+                st = _new_player_state()
+                p_state[pid] = st
+            st["n"] += 1
+            st["last_ord"] = float(day_ord)
+            st["last_team"] = str(r.team_canon)
+            st["last_pos"] = str(r.position)
+            st["last_name"] = str(getattr(r, "player_display_name", getattr(r, "player_name", pid)))
+            st["snap_f"].update(float(r.offense_pct)); st["snap_s"].update(float(r.offense_pct))
+            st["tsh_f"].update(float(r.target_share)); st["tsh_s"].update(float(r.target_share))
+            st["wopr"].update(float(r.wopr)); st["ay_sh"].update(float(r.air_yards_share))
+            st["car_f"].update(float(r.carries)); st["car_s"].update(float(r.carries))
+            st["att_f"].update(float(r.attempts)); st["att_s"].update(float(r.attempts))
+            st["py_f"].update(float(r.passing_yards)); st["py_s"].update(float(r.passing_yards))
+            st["ptd_f"].update(float(r.passing_tds)); st["ptd_s"].update(float(r.passing_tds))
+            st["ry_f"].update(float(r.rushing_yards)); st["ry_s"].update(float(r.rushing_yards))
+            st["rcy_f"].update(float(r.receiving_yards)); st["rcy_s"].update(float(r.receiving_yards))
+            st["rec_f"].update(float(r.receptions)); st["rec_s"].update(float(r.receptions))
+            st["td_f"].update(float(r.anytime_td)); st["td_s"].update(float(r.anytime_td))
+
+            if pd.notna(r.rz_touch_share): st["rz_sh"].update(float(r.rz_touch_share))
+            if pd.notna(r.i10_touch_share): st["i10_sh"].update(float(r.i10_touch_share))
+            if pd.notna(r.gl_touch_share): st["gl_sh"].update(float(r.gl_touch_share))
+            if pd.notna(r.rz_targets): st["rz_tgt"].update(float(r.rz_targets))
+            if pd.notna(r.rz_carries): st["rz_car"].update(float(r.rz_carries))
+            if pd.notna(r.rz_pass_att): st["rz_pa"].update(float(r.rz_pass_att))
+            if pd.notna(r.rec_adot): st["adot"].update(float(r.rec_adot))
+            if pd.notna(r.deep_targets): st["deep_tgt"].update(float(r.deep_targets))
+            if pd.notna(r.qb_scrambles): st["scram"].update(float(r.qb_scrambles))
+            if pd.notna(r.designed_carries): st["dcar"].update(float(r.designed_carries))
+
+            if float(r.receptions) >= 1.0:
+                st["yac_r"].update(float(np.clip(r.receiving_yards_after_catch / r.receptions, -2.0, 25.0)))
+            if float(r.targets) >= 1.0:
+                st["catch_r"].update(float(np.clip(r.receptions / r.targets, 0.0, 1.0)))
+                st["ypt"].update(float(np.clip(r.receiving_yards / r.targets, 0.0, 25.0)))
+            if float(r.carries) >= 2.0:
+                st["ypc"].update(float(np.clip(r.rushing_yards / r.carries, -2.0, 14.0)))
+            if float(r.attempts) >= 5.0:
+                st["ypa"].update(float(np.clip(r.passing_yards / r.attempts, 1.0, 15.0)))
+                db = max(1.0, float(r.attempts + r.sacks_suffered + 0.5 * r.carries))
+                ep_db = float(np.clip((r.passing_epa + r.rushing_epa) / db, -0.8, 0.8))
+                st["pepa"].update(ep_db)
+                st["cpoe"].update(float(np.clip(r.passing_cpoe, -25.0, 25.0)))
+                if str(r.position) == "QB":
+                    qb_epa_st[pid].update(ep_db)
+
+            if pd.notna(r.ngs_sep): st["n_sep"].update(float(r.ngs_sep))
+            if pd.notna(r.ngs_yac_oe): st["n_yac"].update(float(r.ngs_yac_oe))
+            if pd.notna(r.ngs_ryoe): st["n_ryoe"].update(float(r.ngs_ryoe))
+            if pd.notna(r.ngs_ttt): st["n_ttt"].update(float(r.ngs_ttt))
+
+            gk = (str(r.game_id), str(r.opp_canon))
+            opp_p_g[gk] += float(r.passing_yards)
+            opp_ptd_g[gk] += float(r.passing_tds)
+            opp_ru_g[gk] += float(r.rushing_yards)
+            opp_rc_g[gk] += float(r.receiving_yards)
             opp_td_g[gk] += float(r.rushing_tds + r.receiving_tds)
-        for (_, opp), v in opp_pass_g.items():
-            opp_pass_hist[opp].append(v)
-        for (_, opp), v in opp_rush_g.items():
-            opp_rush_hist[opp].append(v)
-        for (_, opp), v in opp_rec_g.items():
-            opp_rec_hist[opp].append(v)
-        for (_, opp), v in opp_td_g.items():
-            opp_td_hist[opp].append(v)
+            seen_tm_games.add((str(r.game_id), str(r.team_canon), int(r.season), str(r.team_qb_id)))
 
-    return pd.DataFrame(out_rows)
+        for (_, opp), v in opp_p_g.items(): opp_pass[opp].update(v)
+        for (_, opp), v in opp_ptd_g.items(): opp_ptd[opp].update(v)
+        for (_, opp), v in opp_ru_g.items(): opp_rush[opp].update(v)
+        for (_, opp), v in opp_rc_g.items(): opp_rec[opp].update(v)
+        for (_, opp), v in opp_td_g.items(): opp_td[opp].update(v)
+
+        for gid, tm_c, sea, tqb_id in seen_tm_games:
+            if tqb_id:
+                tm_qb_cnt[(sea, tm_c)][tqb_id] += 1
+            if (gid, tm_c) in pbp_tm_map:
+                pr_v, pl_v, rz_v, sk_v = pbp_tm_map[(gid, tm_c)]
+                tm_proe[tm_c].update(pr_v)
+                tm_plays[tm_c].update(pl_v)
+                tm_rz_tr[tm_c].update(rz_v)
+                opp_sack[tm_c].update(sk_v)
+
+    feat_df = pd.DataFrame(out_rows)
+    if not return_state:
+        return feat_df
+    state = {
+        "p_state": p_state, "opp_pass": opp_pass, "opp_ptd": opp_ptd, "opp_rush": opp_rush,
+        "opp_rec": opp_rec, "opp_td": opp_td, "tm_proe": tm_proe, "tm_plays": tm_plays,
+        "tm_rz_tr": tm_rz_tr, "opp_sack": opp_sack, "qb_epa_st": qb_epa_st,
+        "tm_qb_cnt": tm_qb_cnt, "out_by_swt": out_by_swt, "self_inj": self_inj,
+        "bio_birth": bio_birth, "bio_rookie": bio_rookie, "bio_draft": bio_draft,
+        "pk_f": pk_f, "pk_s": pk_s,
+    }
+    return feat_df, state
 
 
-def _prop_feature_matrix(df: pd.DataFrame, prop: str) -> np.ndarray:
-    opp_col = {
-        "passing_yards": "opp_pass_allow",
-        "rushing_yards": "opp_rush_allow",
-        "receiving_yards": "opp_rec_allow",
-        "receptions": "opp_rec_allow",
-        "anytime_td": "opp_td_allow",
-    }[prop]
-    cols = [
-        f"{prop}_fast",
-        f"{prop}_slow",
-        "snap_ewma_fast",
-        "snap_ewma_slow",
-        "tshare_ewma",
-        "wopr_ewma",
-        "carry_ewma",
-        "att_ewma",
-        "td_ewma",
-        opp_col,
-        "missing_team_tshare",
-        "missing_team_carries",
-        "vegas_total",
-        "team_implied_pts",
-        "team_spread",
-        "is_home",
-        "is_dome",
-        "outdoor_wind",
-        "outdoor_cold",
-        "rest_diff",
-    ]
-    return df[cols].to_numpy(dtype=np.float64)
+def build_causal_nfl_player_features(
+    player_week: pd.DataFrame,
+    games: pd.DataFrame,
+    snap_counts: pd.DataFrame | None = None,
+    injuries: pd.DataFrame | None = None,
+    config: NFLPropConfig | None = None,
+    *,
+    pbp_player_game: pd.DataFrame | None = None,
+    pbp_team_game: pd.DataFrame | None = None,
+    ridge_ratings: pd.DataFrame | None = None,
+    match_script_df: pd.DataFrame | None = None,
+    players_bio: pd.DataFrame | None = None,
+    ngs_passing: pd.DataFrame | None = None,
+    ngs_rushing: pd.DataFrame | None = None,
+    ngs_receiving: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Build strictly causal pre-game NFL player-week feature table (gameday < current_gameday)."""
+    out = _build_causal_state_and_features(
+        player_week, games, snap_counts=snap_counts, injuries=injuries, config=config,
+        pbp_player_game=pbp_player_game, pbp_team_game=pbp_team_game,
+        ridge_ratings=ridge_ratings, match_script_df=match_script_df,
+        players_bio=players_bio, ngs_passing=ngs_passing,
+        ngs_rushing=ngs_rushing, ngs_receiving=ngs_receiving, return_state=False,
+    )
+    assert isinstance(out, pd.DataFrame)
+    return out
+
+
+def build_upcoming_player_features(
+    upcoming_games: pd.DataFrame,
+    state: dict[str, Any],
+    *,
+    ridge_ratings: pd.DataFrame | None = None,
+    match_script_df: pd.DataFrame | None = None,
+    weather_overrides: dict[str, dict[str, float]] | None = None,
+    active_lookback_days: float = 42.0,
+) -> pd.DataFrame:
+    """Build exact train/serve-parity pre-game features for active players on upcoming unplayed games."""
+    team_map = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
+    ug = upcoming_games.copy()
+    ug["gameday_dt"] = pd.to_datetime(ug["gameday"]).dt.normalize()
+    ug["h_canon"] = ug["home_team"].astype(str).replace(team_map)
+    ug["a_canon"] = ug["away_team"].astype(str).replace(team_map)
+
+    if match_script_df is not None and not match_script_df.empty:
+        ms = match_script_df[["game_id", "pred_total", "pred_margin"]].drop_duplicates("game_id")
+        ug = ug.merge(ms, on="game_id", how="left")
+    if ridge_ratings is not None and not ridge_ratings.empty:
+        rr_cols = [
+            "game_id", "h_ridge_pass_def_fast", "a_ridge_pass_def_fast",
+            "h_ridge_rush_def_fast", "a_ridge_rush_def_fast",
+            "h_ridge_pts_def_fast", "a_ridge_pts_def_fast",
+        ]
+        avail = [c for c in rr_cols if c in ridge_ratings.columns]
+        ug = ug.merge(ridge_ratings[avail].drop_duplicates("game_id"), on="game_id", how="left")
+
+    p_state = state["p_state"]
+    # Index recently active players by team_canon
+    by_team: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
+    for pid, st in p_state.items():
+        if st["n"] >= 2 and st["last_team"]:
+            by_team[st["last_team"]].append((pid, st))
+
+    rows: list[dict[str, Any]] = []
+    for r in ug.itertuples(index=False):
+        gid = str(r.game_id)
+        sea, wk = int(r.season), int(r.week)
+        gdt = r.gameday_dt
+        day_ord = float((gdt - pd.Timestamp("2000-01-01")).days)
+        ht, at = str(r.h_canon), str(r.a_canon)
+
+        enc = is_stadium_enclosed(getattr(r, "roof", None), ht)
+        is_dome = 1.0 if enc else 0.0
+        wx = (weather_overrides or {}).get(gid)
+        wind_v = float(wx["wind_mph"]) if wx is not None else (float(r.wind) if pd.notna(getattr(r, "wind", np.nan)) else 6.0)
+        temp_v = float(wx["temp_f"]) if wx is not None else (float(r.temp) if pd.notna(getattr(r, "temp", np.nan)) else 60.0)
+        out_wind = 0.0 if enc else float(np.clip(wind_v, 0.0, 35.0))
+        wind_ex = max(0.0, out_wind - 10.0)
+        out_cold = 0.0 if enc else float(max(0.0, 40.0 - temp_v))
+
+        ptot = float(getattr(r, "pred_total", 44.5)) if pd.notna(getattr(r, "pred_total", np.nan)) else 44.5
+        pmgn = float(getattr(r, "pred_margin", 0.0)) if pd.notna(getattr(r, "pred_margin", np.nan)) else 0.0
+        hr = float(getattr(r, "home_rest", 7.0)) if pd.notna(getattr(r, "home_rest", np.nan)) else 7.0
+        ar = float(getattr(r, "away_rest", 7.0)) if pd.notna(getattr(r, "away_rest", np.nan)) else 7.0
+
+        sides = [
+            (str(r.home_team), str(r.away_team), ht, at, 1.0, pmgn, hr - ar,
+             str(getattr(r, "home_qb_id", "") or ""),
+             float(getattr(r, "a_ridge_pass_def_fast", 0.0) or 0.0),
+             float(getattr(r, "a_ridge_rush_def_fast", 0.0) or 0.0),
+             float(getattr(r, "a_ridge_pts_def_fast", 0.0) or 0.0)),
+            (str(r.away_team), str(r.home_team), at, ht, 0.0, -pmgn, ar - hr,
+             str(getattr(r, "away_qb_id", "") or ""),
+             float(getattr(r, "h_ridge_pass_def_fast", 0.0) or 0.0),
+             float(getattr(r, "h_ridge_rush_def_fast", 0.0) or 0.0),
+             float(getattr(r, "h_ridge_pts_def_fast", 0.0) or 0.0)),
+        ]
+        for tm_raw, opp_raw, tm_c, opp_c, is_h, spr, rdiff, tqb_id, op_pdef, op_rdef, op_ptdef in sides:
+            out_pids = state["out_by_swt"].get((sea, wk, tm_c), set())
+            for pid, st in by_team.get(tm_c, ()):
+                if (day_ord - st["last_ord"]) > active_lookback_days:
+                    continue
+                if pid in out_pids:
+                    continue  # skip players ruled Out / Doubtful for this fixture
+                rec = _extract_player_feature_dict(
+                    game_id=gid, season=sea, week=wk, gameday_dt=gdt, day_ord=day_ord,
+                    pid=pid, player_name=st["last_name"] or pid, pos=st["last_pos"],
+                    team_raw=tm_raw, opp_raw=opp_raw, tm=tm_c, opp=opp_c, team_qb_id=tqb_id,
+                    is_home=is_h, is_dome=is_dome, outdoor_wind=out_wind, wind_excess=wind_ex,
+                    outdoor_cold=out_cold, rest_diff=rdiff,
+                    script_total=ptot, script_team_pts=0.5 * ptot + 0.5 * spr, script_team_spread=spr,
+                    opp_ridge_pass_def=op_pdef, opp_ridge_rush_def=op_rdef, opp_ridge_pts_def=op_ptdef,
+                    p_state=p_state, opp_pass=state["opp_pass"], opp_ptd=state["opp_ptd"],
+                    opp_rush=state["opp_rush"], opp_rec=state["opp_rec"], opp_td=state["opp_td"],
+                    tm_proe=state["tm_proe"], tm_plays=state["tm_plays"], tm_rz_tr=state["tm_rz_tr"],
+                    opp_sack=state["opp_sack"], qb_epa_st=state["qb_epa_st"], tm_qb_cnt=state["tm_qb_cnt"],
+                    out_by_swt=state["out_by_swt"], self_inj=state["self_inj"],
+                    bio_birth=state["bio_birth"], bio_rookie=state["bio_rookie"], bio_draft=state["bio_draft"],
+                    pk_f=state["pk_f"], pk_s=state["pk_s"],
+                )
+                rows.append(rec)
+
+    return pd.DataFrame(rows)
 
 
 def fit_nfl_player_prop_models(
     feat_df: pd.DataFrame,
     *,
+    train_min_season: int = 2019,
     train_max_season: int = 2024,
     config: NFLPropConfig | None = None,
 ) -> NFLPropModels:
-    """Fit all 5 NFL player prop heads strictly on seasons <= train_max_season."""
+    """Fit all 6 NFL player prop heads strictly on seasons in [train_min_season, train_max_season]."""
     cfg = config or NFLPropConfig()
-    heads: dict[str, LinearHead] = {}
+    heads: dict[str, PropHead] = {}
+    tr_all = feat_df[(feat_df["season"] >= train_min_season) & (feat_df["season"] <= train_max_season)]
+    seasons = sorted(int(s) for s in tr_all["season"].unique())
+
     for prop, spec in PROP_SPECS.items():
-        sub = feat_df[
-            (feat_df["season"] <= train_max_season)
-            & (feat_df["position"].isin(spec["positions"]))
-            & (feat_df["n_prev_games"] >= spec["min_prev_games"])
-        ].copy()
-        if prop == "passing_yards":
-            sub = sub[sub["att_ewma"] >= 10.0]
-        elif prop == "rushing_yards":
-            sub = sub[sub["carry_ewma"] >= 4.0]
-        elif prop in ("receiving_yards", "receptions"):
-            sub = sub[sub["tshare_ewma"] >= 0.08]
-        else:
-            sub = sub[(sub["snap_ewma_fast"] >= 0.25) | (sub["carry_ewma"] >= 4.0) | (sub["tshare_ewma"] >= 0.08)]
+        sub = _prop_filter(tr_all, prop)
         X = _prop_feature_matrix(sub, prop)
         y = sub[prop].to_numpy(dtype=np.float64)
-        if spec["kind"] == "binary":
-            heads[prop] = _fit_logit(X, y, l2=cfg.logit_l2)
+        kind = spec["kind"]
+        dist = spec["dist"]
+
+        if kind == "binary":
+            w, b, fmu, fsd = _fit_logit_core(X, y, l2=cfg.logit_l2)
+            rsd = 0.0
         else:
-            heads[prop] = _fit_ridge(X, y, alpha=cfg.ridge_alpha)
-    return NFLPropModels(config=cfg, heads=heads)
+            w, b, fmu, fsd, rsd = _fit_ridge_core(X, y, alpha=cfg.ridge_alpha)
+
+        lgb_mdl = None
+        cb_mdl = None
+        w_lin, w_lgb, w_cb = 1.0, 0.0, 0.0
+        if cfg.model_family == "lgbm" and len(sub) >= 300:
+            lgb_mdl = _fit_lgbm(X, y, kind)
+            w_lin, w_lgb, w_cb = 0.0, 1.0, 0.0
+        elif cfg.model_family == "ensemble" and len(sub) >= 300:
+            lgb_mdl = _fit_lgbm(X, y, kind)
+            w_lin, w_lgb, w_cb = 0.50, 0.50, 0.0
+        elif cfg.model_family == "ensemble3" and len(sub) >= 300:
+            lgb_mdl = _fit_lgbm(X, y, kind)
+            cb_mdl = _fit_catboost(X, y, kind)
+            w_lin, w_lgb, w_cb = cfg.w_lin, cfg.w_lgb, cfg.w_cb
+
+        # Chronological OOF on last 2 seasons inside train window for sigma / NegBin r / temp calibration
+        oof_y_list, oof_p_list, oof_n_list, oof_ex_list = [], [], [], []
+        for s in seasons[1:][-2:]:
+            s_tr = sub[sub["season"] < s]
+            s_va = sub[sub["season"] == s]
+            if len(s_tr) < 150 or len(s_va) < 30:
+                continue
+            Xtr = _prop_feature_matrix(s_tr, prop)
+            ytr = s_tr[prop].to_numpy(dtype=np.float64)
+            Xva = _prop_feature_matrix(s_va, prop)
+            yva = s_va[prop].to_numpy(dtype=np.float64)
+            if kind == "binary":
+                sw, sb, smu, ssd = _fit_logit_core(Xtr, ytr, l2=cfg.logit_l2)
+                p_lin = 1.0 / (1.0 + np.exp(-np.clip(sb + np.nan_to_num((Xva - smu) / ssd, nan=0.0) @ sw, -20.0, 20.0)))
+                acc = w_lin * p_lin; tw = w_lin
+                if w_lgb > 0.0:
+                    acc = acc + w_lgb * _fit_lgbm(Xtr, ytr, kind, fast=True).predict_proba(Xva)[:, 1]; tw += w_lgb
+                if w_cb > 0.0:
+                    acc = acc + w_cb * _fit_catboost(Xtr, ytr, kind, fast=True).predict_proba(Xva)[:, 1]; tw += w_cb
+                p_va = acc / max(1e-9, tw)
+            else:
+                sw, sb, smu, ssd, _ = _fit_ridge_core(Xtr, ytr, alpha=cfg.ridge_alpha)
+                p_lin = np.maximum(0.0, sb + np.nan_to_num((Xva - smu) / ssd, nan=0.0) @ sw)
+                acc = w_lin * p_lin; tw = w_lin
+                if w_lgb > 0.0:
+                    acc = acc + w_lgb * np.maximum(0.0, _fit_lgbm(Xtr, ytr, kind, fast=True).predict(Xva)); tw += w_lgb
+                if w_cb > 0.0:
+                    acc = acc + w_cb * np.maximum(0.0, _fit_catboost(Xtr, ytr, kind, fast=True).predict(Xva)); tw += w_cb
+                p_va = np.maximum(0.0, acc / max(1e-9, tw))
+            oof_y_list.append(yva)
+            oof_p_list.append(p_va)
+            oof_n_list.append(s_va["n_prev_games"].to_numpy(float))
+            oof_ex_list.append(s_va[["snap_ewma_fast", "outdoor_wind", "script_total"]].to_numpy(float))
+
+        sigma_mdl = None
+        nb_r = 10.0
+        cal = TemperatureCalibrator()
+        p_zero = float(np.mean(y <= 0.0)) if dist == "gamma" else 0.0
+        if oof_y_list:
+            oy = np.concatenate(oof_y_list)
+            op = np.concatenate(oof_p_list)
+            on = np.concatenate(oof_n_list)
+            oex = np.vstack(oof_ex_list)
+            if kind == "binary":
+                cal = TemperatureCalibrator.fit(oy, op, l2_slope=1.5)
+            elif dist == "negbin":
+                nb_r = fit_negbin_dispersion(oy, op)
+            else:
+                sigma_mdl = HeteroscedasticSigmaModel.fit(
+                    oy, op, on, oex, alpha=120.0, scale_floor=spec["floor_sd"]
+                )
+
+        heads[prop] = PropHead(
+            prop=prop, kind=kind, dist=dist, feature_cols=_prop_feature_cols(prop),
+            coef=w, intercept=b, feat_mu=fmu, feat_sd=fsd, resid_sd=rsd,
+            lgbm_model=lgb_mdl, catboost_model=cb_mdl, w_lin=w_lin, w_lgb=w_lgb, w_cb=w_cb,
+            sigma_model=sigma_mdl, nb_r=nb_r, calibrator=cal, p_zero_base=min(0.25, p_zero),
+        )
+
+    return NFLPropModels(config=cfg, heads=heads, market_free=(cfg.script_source != "market"))
 
 
 def evaluate_nfl_player_props_oos(
@@ -412,46 +1220,134 @@ def evaluate_nfl_player_props_oos(
     feat_df: pd.DataFrame,
     *,
     test_min_season: int = 2025,
+    test_max_season: int | None = None,
 ) -> pd.DataFrame:
-    """Evaluate all 5 NFL player props strictly out-of-sample on seasons >= test_min_season."""
+    """Evaluate all 6 NFL player props strictly OOS with MAE, RMSE, CRPS, LogLoss, and paired CIs."""
+    mask = feat_df["season"] >= test_min_season
+    if test_max_season is not None:
+        mask &= feat_df["season"] <= test_max_season
+    te_all = feat_df[mask]
+
     rows = []
     for prop, spec in PROP_SPECS.items():
-        sub = feat_df[
-            (feat_df["season"] >= test_min_season)
-            & (feat_df["position"].isin(spec["positions"]))
-            & (feat_df["n_prev_games"] >= spec["min_prev_games"])
-        ].copy()
-        if prop == "passing_yards":
-            sub = sub[sub["att_ewma"] >= 10.0]
-        elif prop == "rushing_yards":
-            sub = sub[sub["carry_ewma"] >= 4.0]
-        elif prop in ("receiving_yards", "receptions"):
-            sub = sub[sub["tshare_ewma"] >= 0.08]
-        else:
-            sub = sub[(sub["snap_ewma_fast"] >= 0.25) | (sub["carry_ewma"] >= 4.0) | (sub["tshare_ewma"] >= 0.08)]
+        if prop not in models.heads:
+            continue
+        sub = _prop_filter(te_all, prop)
+        if sub.empty:
+            continue
+        head = models.heads[prop]
         X = _prop_feature_matrix(sub, prop)
         y = sub[prop].to_numpy(dtype=np.float64)
-        pred = models.heads[prop].predict(X)
+        pred = head.predict(X)
         base = sub[f"{prop}_slow"].to_numpy(dtype=np.float64)
+        n_prev = sub["n_prev_games"].to_numpy(float)
+        ex = sub[["snap_ewma_fast", "outdoor_wind", "script_total"]].to_numpy(float)
+
         if spec["kind"] == "binary":
-            pm = np.clip(pred, 1e-4, 1.0 - 1e-4)
-            pb = np.clip(base, 1e-4, 1.0 - 1e-4)
-            ll_m = float(-np.mean(y * np.log(pm) + (1.0 - y) * np.log(1.0 - pm)))
-            ll_b = float(-np.mean(y * np.log(pb) + (1.0 - y) * np.log(1.0 - pb)))
+            ll_m = binary_logloss(y, pred)
+            ll_b = binary_logloss(y, np.clip(base, 1e-4, 1.0 - 1e-4))
+            boot = paired_bootstrap_diff(ll_m, ll_b)
+            cal = calibration_diagnostics(y, pred)
             rows.append({
                 "prop": prop, "n": len(sub), "metric": "LogLoss",
-                "model": round(ll_m, 5), "baseline": round(ll_b, 5), "delta": round(ll_m - ll_b, 5),
-                "resid_sd": None,
+                "model": round(boot["model_mean"], 5),
+                "baseline": round(boot["bench_mean"], 5),
+                "delta": round(boot["mean_diff"], 5),
+                "ci_lo": round(boot["ci_lo"], 5),
+                "ci_hi": round(boot["ci_hi"], 5),
+                "rmse_model": None, "rmse_base": None,
+                "crps_model": round(cal["brier"], 5),
+                "crps_homosc_norm": None, "crps_gain": None,
+                "dist": head.dist, "cal_slope": cal["cal_slope"], "ece": cal["ece"],
             })
         else:
-            mae_m = float(np.mean(np.abs(y - pred)))
-            mae_b = float(np.mean(np.abs(y - base)))
+            ae_m = np.abs(y - pred)
+            ae_b = np.abs(y - base)
+            boot = paired_bootstrap_diff(ae_m, ae_b)
             rmse_m = float(np.sqrt(np.mean((y - pred) ** 2)))
             rmse_b = float(np.sqrt(np.mean((y - base) ** 2)))
+            sig = head.predict_sigma(pred, n_prev, ex)
+
+            crps_hom = float(np.mean(normal_crps(y, pred, np.full_like(pred, head.resid_sd))))
+            if head.dist == "negbin":
+                crps_m = float(np.mean(negbin_crps(y, pred, head.nb_r)))
+            elif head.dist == "gamma":
+                pz_i = head.p_zero_base * np.exp(-np.maximum(0.0, pred) / 25.0)
+                crps_m = float(np.mean(gamma_crps(y, pred, sig, p_zero=pz_i)))
+            else:
+                crps_m = float(np.mean(normal_crps(y, pred, sig)))
+
             rows.append({
-                "prop": prop, "n": len(sub), "metric": "MAE (RMSE)",
-                "model": round(mae_m, 3), "baseline": round(mae_b, 3), "delta": round(mae_m - mae_b, 3),
+                "prop": prop, "n": len(sub), "metric": "MAE",
+                "model": round(boot["model_mean"], 3),
+                "baseline": round(boot["bench_mean"], 3),
+                "delta": round(boot["mean_diff"], 3),
+                "ci_lo": round(boot["ci_lo"], 3),
+                "ci_hi": round(boot["ci_hi"], 3),
                 "rmse_model": round(rmse_m, 3), "rmse_base": round(rmse_b, 3),
-                "resid_sd": round(models.heads[prop].resid_sd, 2),
+                "crps_model": round(crps_m, 4),
+                "crps_homosc_norm": round(crps_hom, 4),
+                "crps_gain": round(crps_m - crps_hom, 4),
+                "dist": head.dist, "cal_slope": None, "ece": None,
             })
     return pd.DataFrame(rows)
+
+
+def predict_upcoming_props(
+    models: NFLPropModels,
+    upcoming_feat: pd.DataFrame,
+) -> list[dict[str, Any]]:
+    """Generate structured player-prop projections with full alt-line probability ladders."""
+    if upcoming_feat.empty:
+        return []
+    records: list[dict[str, Any]] = []
+    for prop, spec in PROP_SPECS.items():
+        if prop not in models.heads:
+            continue
+        sub = _prop_filter(upcoming_feat, prop)
+        if sub.empty:
+            continue
+        head = models.heads[prop]
+        X = _prop_feature_matrix(sub, prop)
+        pred = head.predict(X)
+        n_prev = sub["n_prev_games"].to_numpy(float)
+        ex = sub[["snap_ewma_fast", "outdoor_wind", "script_total"]].to_numpy(float)
+        sig = head.predict_sigma(pred, n_prev, ex) if spec["kind"] != "binary" else np.zeros(len(sub))
+
+        for i, r in enumerate(sub.itertuples(index=False)):
+            mu_i = float(pred[i])
+            sd_i = float(sig[i])
+            rec: dict[str, Any] = {
+                "game_id": str(r.game_id),
+                "season": int(r.season),
+                "week": int(r.week),
+                "gameday": pd.Timestamp(r.gameday_dt).strftime("%Y-%m-%d"),
+                "team": str(r.team),
+                "opponent_team": str(r.opponent_team),
+                "is_home": bool(r.is_home > 0.5),
+                "player_id": str(r.player_id),
+                "player_name": str(r.player_name),
+                "position": str(r.position),
+                "n_prev_games": int(r.n_prev_games),
+                "prop": prop,
+                "dist": head.dist,
+                "market_free": bool(models.market_free),
+                "pred_mean": round(mu_i, 4 if spec["kind"] == "binary" else 2),
+                "pred_sd": round(sd_i, 2) if spec["kind"] != "binary" else None,
+                "nb_r": round(head.nb_r, 3) if head.dist == "negbin" else None,
+                "script_total": round(float(r.script_total), 1),
+                "script_team_pts": round(float(r.script_team_pts), 1),
+                "outdoor_wind": round(float(r.outdoor_wind), 1),
+                "self_questionable": bool(r.self_questionable > 0.5),
+                "missing_team_tshare": round(float(r.missing_team_tshare_recent), 3),
+            }
+            if spec["kind"] == "binary":
+                rec["prob_yes"] = round(mu_i, 4)
+                rec["fair_odds_yes"] = round(1.0 / max(0.005, mu_i), 2)
+            else:
+                pz_i = head.p_zero_base * math.exp(-max(0.0, mu_i) / 25.0) if head.dist == "gamma" else 0.0
+                rec["alt_lines"] = alt_line_ladder(
+                    prop, mu_i, sd_i, nb_r=head.nb_r, p_zero=pz_i
+                )
+            records.append(rec)
+    return records
