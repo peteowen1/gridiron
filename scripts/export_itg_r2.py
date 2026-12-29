@@ -45,60 +45,93 @@ def _read_opt(cache_dir: pathlib.Path, fname: str) -> pd.DataFrame:
     return pd.read_parquet(p) if p.exists() else pd.DataFrame()
 
 
+def _build_latest_team_map(cache_dir: pathlib.Path) -> tuple[dict[str, str], dict[str, int]]:
+    """Build player_id -> (latest NFL team, latest season) from snap_counts + player_week."""
+    tm_map: dict[str, str] = {}
+    sea_map: dict[str, int] = {}
+    team_alias = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
+    for fname, id_col in (("nfl_snap_counts_all.parquet", "gsis_id"), ("nfl_player_week_all.parquet", "player_id")):
+        p = cache_dir / fname
+        if not p.exists():
+            continue
+        cols = [c for c in (id_col, "team", "season", "week") if c in pd.read_parquet(p, columns=None).columns[:0]] if False else None
+        try:
+            df = pd.read_parquet(p, columns=[id_col, "team", "season", "week"])
+        except Exception:
+            continue
+        df = df.dropna(subset=[id_col, "team"]).sort_values(["season", "week"]).drop_duplicates(id_col, keep="last")
+        for r in df.itertuples(index=False):
+            pid = str(getattr(r, id_col))
+            tm = team_alias.get(str(r.team), str(r.team))
+            sea = int(r.season)
+            if sea >= sea_map.get(pid, -1):
+                tm_map[pid] = tm
+                sea_map[pid] = sea
+    return tm_map, sea_map
+
+
 def build_itg_r2_parquets(
     cache_dir: pathlib.Path = NFL_CACHE_DIR,
     out_dir: pathlib.Path = OUT_DIR,
 ) -> dict[str, dict[str, Any]]:
     out_dir.mkdir(parents=True, exist_ok=True)
     summary: dict[str, dict[str, Any]] = {}
+    tm_map, sea_map = _build_latest_team_map(cache_dir)
 
     # 1) 22-Man Bayesian xRAPM v2
     xr = _read_opt(cache_dir, "nfl_xrapm_ratings.parquet")
     if not xr.empty:
+        xr = xr.copy()
+        xr["last_team"] = xr["player_id"].astype(str).map(tm_map).fillna("")
+        xr["last_season"] = xr["player_id"].astype(str).map(sea_map).fillna(2025).astype("int32")
         keep_xr = [
             c for c in (
-                "player_id", "player_name", "position", "side", "last_team", "team",
+                "player_id", "player_name", "position", "side", "last_team",
                 "last_season", "plays_eff", "xrapm_epv", "xrapm_pts_per_game",
                 "xrapm_pass", "xrapm_rush", "spm_prior",
             )
             if c in xr.columns
         ]
         xr_c = _downcast_for_browser(xr[keep_xr].sort_values("xrapm_pts_per_game", ascending=False))
-        p = out_dir / "nfl_xrapm_ratings.parquet"
-        xr_c.to_parquet(p, index=False, compression="zstd")
+        p = out_dir / "xrapm.parquet"
+        xr_c.to_parquet(p, index=False, compression="snappy")
         summary[p.name] = {"rows": len(xr_c), "kb": round(p.stat().st_size / 1024.0, 1)}
 
-    # 2) Unified All-Position EB Skill Leaderboards (11 player skill tables -> 1 tidy table!)
-    skill_specs: list[tuple[str, str, str, str, str, str, str, str]] = [
-        ("nfl_skill_ratings_qb_passing.parquet", "QB Passing", "QB", "db_eff", "qb_pass_pts_per_game", "CPOE %", "cpoe_pct", "qb_epa_per_db"),
-        ("nfl_skill_ratings_wr_te_receiving.parquet", "WR/TE Receiving", "WR/TE", "tgt_eff", "rec_pts_per_game", "YAC OE", "yac_oe_per_rec", "wr_epa_per_tgt"),
-        ("nfl_skill_ratings_rb_rushing.parquet", "RB Rushing", "RB", "carries_eff", "rb_pts_per_game", "RYOE/car", "ryoe_per_carry", "rb_epa_per_carry"),
-        ("nfl_skill_ratings_ol_combined.parquet", "Offensive Line", "OL", "plays_eff", "ol_total_pts_per_game", "PassPro pts/g", "ol_passpro_pts_per_game", "ol_runblock_pts_per_game"),
-        ("nfl_skill_ratings_def_passrush.parquet", "Pass Rush (EDGE/IDL)", "DL/EDGE", "plays_eff", "passrush_pts_per_game", "Sack/Hit OE", "disrupt_sh_oe_pct", "hurry_oe_pct"),
-        ("nfl_skill_ratings_def_runstop.parquet", "Run Defense", "DEF", "plays_eff", "runstop_pts_per_game", "RYOE Allowed", "ryoe_allowed_per_run", "runstop_epa_per_run"),
-        ("nfl_skill_ratings_lb_combined.parquet", "Off-Ball LB (3-Part)", "LB", "plays_eff", "lb_total_pts_per_game", "Coverage pts/g", "lb_cov_pts_per_game", "lb_run_pts_per_game"),
-        ("nfl_skill_ratings_cb_coverage.parquet", "Cornerback Coverage", "CB", "plays_eff", "cb_total_pts_per_game", "Zone Cov pts/g", "cb_cov_pts_per_game", "cb_ballhawk_pts_per_game"),
-        ("nfl_skill_ratings_saf_combined.parquet", "Safety (Cov + Run)", "SAF", "plays_eff", "saf_total_pts_per_game", "Zone Cov pts/g", "saf_cov_pts_per_game", "saf_run_pts_per_game"),
-        ("nfl_skill_ratings_kickers.parquet", "Kickers (xFG)", "K", "kicks_eff", "fg_pts_oe_per_game", "FGOE %", "fgoe_pct", "avg_dist"),
-        ("nfl_skill_ratings_punters.parquet", "Punters (xPunt)", "P", "punts_eff", "punt_pts_oe_per_game", "Net Yds OE", "net_yds_oe_per_punt", "avg_net_yds"),
+    # 2) Unified All-Position EB Skill Leaderboards (ALL 11 player skill tables -> 1 tidy table!)
+    skill_specs: list[tuple[str, str, str, str | None, str, str, str, str, str, str]] = [
+        ("nfl_skill_ratings_qb_passing.parquet", "QB Passing", "QB", None, "db_eff", "qb_pass_pts_per_game", "CPOE %", "cpoe_pct", "EPA/DB", "qb_epa_per_db"),
+        ("nfl_skill_ratings_wr_te_receiving.parquet", "WR/TE Receiving", "WR", None, "tgt_eff", "wr_rec_pts_per_game", "Catch OE %", "catch_oe_pct", "YAC OE", "yac_oe_per_rec"),
+        ("nfl_skill_ratings_rb_rushing.parquet", "RB Rushing", "RB", None, "carries_eff", "rb_rush_pts_per_game", "OL-Adj RYOE", "ol_adj_ryoe_per_att", "YPC", "ypc"),
+        ("nfl_skill_ratings_ol_combined.parquet", "Offensive Line", "OL", "ol_slot", "pass_snaps_eff", "ol_total_pts_per_game", "PassPro pts/g", "ol_passpro_pts_per_game", "RunBlk pts/g", "ol_runblock_pts_per_game"),
+        ("nfl_skill_ratings_def_passrush.parquet", "Pass Rush (EDGE/IDL)", "EDGE", "def_slot", "pass_snaps_eff", "def_passrush_pts_per_game", "Sacks (eff)", "sacks_eff", "QB Hits (eff)", "qbhits_eff"),
+        ("nfl_skill_ratings_def_runstop.parquet", "Run Defense", "DL", "def_slot", "run_snaps_eff", "def_runstop_pts_per_game", "RYOE/snap", "def_runstop_ryoe_per_snap", "Snap Share", "def_snap_share"),
+        ("nfl_skill_ratings_lb_combined.parquet", "Off-Ball LB (3-Part)", "LB", "def_slot", "cov_snaps_eff", "lb_total_pts_per_game", "Cov pts/g", "lb_cov_pts_per_game", "Run pts/g", "lb_runstop_pts_per_game"),
+        ("nfl_skill_ratings_cb_coverage.parquet", "Cornerback Coverage", "CB", "def_slot", "cov_snaps_eff", "cov_pts_per_game", "INTs (eff)", "ints_eff", "PDs (eff)", "pds_eff"),
+        ("nfl_skill_ratings_saf_combined.parquet", "Safety (Cov + Run)", "SAF", "def_slot", "cov_snaps_eff", "saf_total_pts_per_game", "Cov pts/g", "saf_cov_pts_per_game", "Run pts/g", "saf_runstop_pts_per_game"),
+        ("nfl_skill_ratings_kickers.parquet", "Kickers (xFG)", "K", None, "kicks_eff", "fg_pts_oe_per_game", "FGOE %", "fgoe_pct", "Avg Dist", "avg_dist"),
+        ("nfl_skill_ratings_punters.parquet", "Punters (xPunt)", "P", None, "punts_eff", "punt_pts_oe_per_game", "Net Yds OE", "net_yds_oe_per_punt", "Avg Net", "avg_net_yds"),
     ]
     skill_frames: list[pd.DataFrame] = []
-    for fname, cat, def_pos, vol_col, pts_col, m1_lbl, m1_col, m2_col in skill_specs:
+    for fname, cat, def_pos, slot_col, vol_col, pts_col, m1_lbl, m1_col, m2_lbl, m2_col in skill_specs:
         df = _read_opt(cache_dir, fname)
         if df.empty or pts_col not in df.columns:
-            continue
+            raise ValueError(f"Missing expected skill parquet/column: {fname} ({pts_col})")
+        pids = df["player_id"].astype(str) if "player_id" in df.columns else pd.Series("", index=df.index)
+        pos_s = df[slot_col].fillna(df["position"]).astype(str) if (slot_col and slot_col in df.columns) else (
+            df["position"].astype(str) if "position" in df.columns else pd.Series(def_pos, index=df.index)
+        )
         sub = pd.DataFrame({
             "category": cat,
-            "player_id": df["player_id"].astype(str) if "player_id" in df.columns else "",
-            "player_name": df["player_name"].astype(str) if "player_name" in df.columns else "",
-            "position": df["position"].astype(str) if "position" in df.columns else def_pos,
-            "last_team": df["last_team"].astype(str) if "last_team" in df.columns else (df["team"].astype(str) if "team" in df.columns else ""),
+            "player_id": pids,
+            "player_name": df["player_name"].astype(str),
+            "position": pos_s,
+            "last_team": pids.map(tm_map).fillna(""),
             "last_season": pd.to_numeric(df["last_season"], errors="coerce").fillna(2025).astype("int32") if "last_season" in df.columns else np.int32(2025),
             "volume_eff": pd.to_numeric(df[vol_col], errors="coerce").fillna(0.0) if vol_col in df.columns else 0.0,
             "pts_per_game": pd.to_numeric(df[pts_col], errors="coerce").fillna(0.0),
             "metric_1_label": m1_lbl,
             "metric_1_val": pd.to_numeric(df[m1_col], errors="coerce") if m1_col in df.columns else np.nan,
-            "metric_2_label": m2_col,
+            "metric_2_label": m2_lbl,
             "metric_2_val": pd.to_numeric(df[m2_col], errors="coerce") if m2_col in df.columns else np.nan,
         })
         skill_frames.append(sub)
@@ -107,8 +140,8 @@ def build_itg_r2_parquets(
         sk_all = _downcast_for_browser(
             pd.concat(skill_frames, ignore_index=True).sort_values(["category", "pts_per_game"], ascending=[True, False])
         )
-        p = out_dir / "nfl_skill_players.parquet"
-        sk_all.to_parquet(p, index=False, compression="zstd")
+        p = out_dir / "skill-players.parquet"
+        sk_all.to_parquet(p, index=False, compression="snappy")
         summary[p.name] = {"rows": len(sk_all), "kb": round(p.stat().st_size / 1024.0, 1)}
 
     # 3) Unified Head Coaches + OCs + DCs (22-player controlled xRAPM)
@@ -153,16 +186,16 @@ def build_itg_r2_parquets(
         co_all = _downcast_for_browser(
             pd.concat(c_frames, ignore_index=True).sort_values(["role", "total_pts_per_game"], ascending=[True, False])
         )
-        p = out_dir / "nfl_coaches_ratings.parquet"
-        co_all.to_parquet(p, index=False, compression="zstd")
+        p = out_dir / "coaches.parquet"
+        co_all.to_parquet(p, index=False, compression="snappy")
         summary[p.name] = {"rows": len(co_all), "kb": round(p.stat().st_size / 1024.0, 1)}
 
     # 4) Referee EB Profiles
     rf = _read_opt(cache_dir, "nfl_skill_ratings_referees.parquet")
     if not rf.empty:
         rf_c = _downcast_for_browser(rf.sort_values("ref_pen_yds_delta", ascending=False))
-        p = out_dir / "nfl_referees_ratings.parquet"
-        rf_c.to_parquet(p, index=False, compression="zstd")
+        p = out_dir / "referees.parquet"
+        rf_c.to_parquet(p, index=False, compression="snappy")
         summary[p.name] = {"rows": len(rf_c), "kb": round(p.stat().st_size / 1024.0, 1)}
 
     # 5) Upcoming NFL Matches (Match v6 + Open-Meteo Forecast Parity)
@@ -197,9 +230,117 @@ def build_itg_r2_parquets(
                     "temp_f": wx.get("temp_f"),
                 })
             um_df = _downcast_for_browser(pd.DataFrame(rows_m))
-            p = out_dir / "nfl_upcoming_matches.parquet"
-            um_df.to_parquet(p, index=False, compression="zstd")
+            p = out_dir / "matches.parquet"
+            um_df.to_parquet(p, index=False, compression="snappy")
             summary[p.name] = {"rows": len(um_df), "kb": round(p.stat().st_size / 1024.0, 1)}
+
+    # 6) Weekly Upcoming Player Props (from upcoming_nfl_player_props.json)
+    up_p_path = cache_dir / "upcoming_nfl_player_props.json"
+    if up_p_path.exists():
+        ppay = json.loads(up_p_path.read_text(encoding="utf-8"))
+        projs = ppay.get("projections") or []
+        if projs:
+            rows_p = [
+                {
+                    "game_id": r["game_id"],
+                    "season": int(r["season"]),
+                    "week": int(r["week"]),
+                    "gameday": r["gameday"],
+                    "team": r["team"],
+                    "opponent_team": r["opponent_team"],
+                    "player_name": r["player_name"],
+                    "position": r["position"],
+                    "prop": r["prop"],
+                    "pred_mean": r.get("pred_mean"),
+                    "pred_sd": r.get("pred_sd"),
+                    "prob_yes": r.get("prob_yes"),
+                    "fair_odds_yes": r.get("fair_odds_yes"),
+                    "p_play": r.get("p_play", 0.96),
+                    "injury_status": r.get("injury_status", "active"),
+                    "script_total": r.get("script_total"),
+                    "outdoor_wind": r.get("outdoor_wind"),
+                }
+                for r in projs
+            ]
+            pr_df = _downcast_for_browser(pd.DataFrame(rows_p))
+            p = out_dir / "props.parquet"
+            pr_df.to_parquet(p, index=False, compression="snappy")
+            summary[p.name] = {"rows": len(pr_df), "kb": round(p.stat().st_size / 1024.0, 1)}
+
+    # 7) Team Roster + Coaching Strength (Active 22-Man xRAPM + HC/OC/DC across all 32 teams)
+    sc = _read_opt(cache_dir, "nfl_snap_counts_all.parquet")
+    if not xr.empty and not sc.empty:
+        team_alias = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
+        sc_c = sc.copy()
+        sc_c["team"] = sc_c["team"].astype(str).replace(team_alias)
+        sc_c["offense_pct"] = pd.to_numeric(sc_c["offense_pct"], errors="coerce").fillna(0.0)
+        sc_c["defense_pct"] = pd.to_numeric(sc_c["defense_pct"], errors="coerce").fillna(0.0)
+        sc_c = sc_c.dropna(subset=["gsis_id", "team"])
+
+        # Trailing 4 games per team for active snap-weighted 22-man roster composition
+        tm_recent_games: dict[str, set[str]] = {}
+        for tm, grp in sc_c.groupby("team"):
+            g_ord = grp[["game_id", "season", "week"]].drop_duplicates("game_id").sort_values(["season", "week"])
+            tm_recent_games[str(tm)] = set(g_ord["game_id"].tail(4).astype(str))
+        sc_rec = sc_c[sc_c.apply(lambda r: str(r["game_id"]) in tm_recent_games.get(str(r["team"]), set()), axis=1)].copy()
+
+        # Index xRAPM by (side, player_id)
+        xr_off_map = dict(zip(xr[xr["side"] == "off"]["player_id"].astype(str), xr[xr["side"] == "off"]["xrapm_pts_per_game"].astype(float)))
+        xr_def_map = dict(zip(xr[xr["side"] == "def"]["player_id"].astype(str), xr[xr["side"] == "def"]["xrapm_pts_per_game"].astype(float)))
+        xr_name_map = dict(zip(xr["player_id"].astype(str), xr["player_name"].astype(str)))
+
+        # Coach lookup per team (latest season from nfl_coordinators_all.parquet)
+        coords = _read_opt(cache_dir, "nfl_coordinators_all.parquet")
+        hc_map = dict(zip(hc["coach_name"].astype(str), hc["hc_total_pts_per_game"].astype(float))) if not hc.empty else {}
+        oc_map = dict(zip(oc["coach_name"].astype(str), oc["oc_pts_per_game"].astype(float))) if not oc.empty else {}
+        dc_map = dict(zip(dc["coach_name"].astype(str), dc["dc_pts_per_game"].astype(float))) if not dc.empty else {}
+        tm_staff: dict[str, tuple[str, str, str]] = {}
+        if not coords.empty:
+            c_lat = coords.sort_values("season").drop_duplicates("team", keep="last")
+            for cr in c_lat.itertuples(index=False):
+                tm_staff[team_alias.get(str(cr.team), str(cr.team))] = (str(cr.hc or ""), str(cr.oc or ""), str(cr.dc or ""))
+
+        tm_rows: list[dict[str, Any]] = []
+        for tm, grp in sc_rec.groupby("team"):
+            n_g = max(1, int(grp["game_id"].nunique()))
+            # Sum player snap share per game across the trailing 4 games
+            agg = grp.groupby(["gsis_id", "position"], as_index=False).agg(
+                off_sh=("offense_pct", lambda s: float(s.sum()) / n_g),
+                def_sh=("defense_pct", lambda s: float(s.sum()) / n_g),
+            )
+            qb_sub = agg[agg["position"].astype(str).str.upper() == "QB"].sort_values("off_sh", ascending=False)
+            qb_name = xr_name_map.get(str(qb_sub.iloc[0]["gsis_id"]), "") if not qb_sub.empty else ""
+            qb_pts = float(sum(float(r.off_sh) * xr_off_map.get(str(r.gsis_id), 0.0) for r in qb_sub.itertuples(index=False)))
+            nonqb_sub = agg[(agg["position"].astype(str).str.upper() != "QB") & (agg["off_sh"] >= 0.15)]
+            off_nonqb_pts = float(sum(float(r.off_sh) * xr_off_map.get(str(r.gsis_id), 0.0) for r in nonqb_sub.itertuples(index=False)))
+            def_sub = agg[agg["def_sh"] >= 0.15]
+            def_pts = float(sum(float(r.def_sh) * xr_def_map.get(str(r.gsis_id), 0.0) for r in def_sub.itertuples(index=False)))
+
+            hc_n, oc_n, dc_n = tm_staff.get(str(tm), ("", "", ""))
+            hc_v = hc_map.get(hc_n, 0.0)
+            oc_v = oc_map.get(oc_n, 0.0) if (oc_n and oc_n.lower() != hc_n.lower()) else 0.0
+            dc_v = dc_map.get(dc_n, 0.0) if (dc_n and dc_n.lower() != hc_n.lower()) else 0.0
+            coach_pts = hc_v + oc_v + dc_v
+
+            tm_rows.append({
+                "team": str(tm),
+                "qb_name": qb_name,
+                "hc_name": hc_n,
+                "oc_name": oc_n or hc_n,
+                "dc_name": dc_n or hc_n,
+                "qb_pts": qb_pts,
+                "off_nonqb_pts": off_nonqb_pts,
+                "def_pts": def_pts,
+                "coach_pts": coach_pts,
+                "roster_pts": qb_pts + off_nonqb_pts + def_pts,
+                "total_pts": qb_pts + off_nonqb_pts + def_pts + coach_pts,
+            })
+
+        if tm_rows:
+            tm_df = _downcast_for_browser(pd.DataFrame(tm_rows).sort_values("total_pts", ascending=False))
+            p = out_dir / "teams.parquet"
+            tm_df.to_parquet(p, index=False, compression="snappy")
+            summary[p.name] = {"rows": len(tm_df), "kb": round(p.stat().st_size / 1024.0, 1)}
 
     return summary
 
@@ -215,6 +356,7 @@ def upload_to_r2(out_dir: pathlib.Path, filenames: list[str]) -> dict[str, str]:
             f"{R2_BUCKET}/{R2_PREFIX}/{fn}",
             "--file", str(fpath),
             "--content-type", "application/octet-stream",
+            "--cache-control", "public, max-age=300",
             "--remote",
         ]
         cp = subprocess.run(cmd, capture_output=True, text=True, shell=True)

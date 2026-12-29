@@ -1,0 +1,55 @@
+﻿# Automated NFL refresh runner for gridironverse (matches hoopverse-nba-shadow-t30 pattern)
+# Scheduled via Windows Task Scheduler (`gridironverse-nfl-refresh`):
+#   - Mon 03:30 AM AEDT (Sun 11:30 AM ET — NFL Sunday T-90m official inactives window)
+#   - Fri 10:15 AM AEDT (Thu 06:15 PM ET — TNF T-90m + weekend slate before betting shadow CLV)
+#   - Wed 08:30 AM AEDT (post-MNF full ratings + R2 leaderboard rebuild when -FullRatings is passed)
+param(
+    [switch]$FullRatings
+)
+
+$ErrorActionPreference = "Stop"
+
+$repoDir = "C:\dev\gridironverse"
+$logDir = "C:\dev\local_odds_cache\nfl\logs"
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$stamp = Get-Date -Format "yyyy-MM-dd_HHmm"
+$logFile = Join-Path $logDir "refresh_$stamp.log"
+
+$env:PYTHONPATH = "$repoDir\src"
+$env:CLOUDFLARE_ACCOUNT_ID = "293a12bb23f882f48029d3fe35c6ec5a"
+$pythonExe = (Get-Command python -ErrorAction SilentlyContinue).Source
+if (-not $pythonExe) { $pythonExe = "C:\Python313\python.exe" }
+
+function Invoke-Step {
+    param([string]$Label, [string[]]$Args)
+    "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] START: $Label" | Tee-Object -FilePath $logFile -Append
+    & $pythonExe @Args 2>&1 | Tee-Object -FilePath $logFile -Append
+    if ($LASTEXITCODE -ne 0) {
+        throw "Step failed ($LASTEXITCODE): $Label"
+    }
+}
+
+# 1) Refresh latest nflverse season parquets & PBP aggregates
+Invoke-Step "Sync latest nflverse data" @("-c", "from gridiron_py.ingest import sync_nflverse_data; sync_nflverse_data(seasons=(2026,), refresh_latest=True)")
+
+# 2) Post-MNF full rebuild of skill/coach/referee ratings (Wednesday or explicit -FullRatings)
+$isWed = ((Get-Date).DayOfWeek -eq [System.DayOfWeek]::Wednesday)
+if ($FullRatings -or $isWed) {
+    Invoke-Step "Rebuild all-position skill, coach & referee ratings" @("$repoDir\scripts\build_skill_ratings.py")
+}
+
+# 3) Export live upcoming Match v6 + Props v2.4 JSONs + append shadow_slate_log.jsonl
+Invoke-Step "Export upcoming NFL matches, props & shadow log" @("$repoDir\scripts\export_upcoming.py", "--live-weather")
+
+# 4) Export compact Snappy R2 parquets & upload to inthegame-data/nfl/ (when CF token is set)
+if ($env:CLOUDFLARE_API_TOKEN) {
+    Invoke-Step "Export & upload compact NFL R2 parquets" @("$repoDir\scripts\export_itg_r2.py", "--upload-r2")
+} else {
+    Invoke-Step "Export compact NFL R2 parquets (local only; CLOUDFLARE_API_TOKEN unset)" @("$repoDir\scripts\export_itg_r2.py")
+}
+
+# 5) Grade settled NFL shadow CLV & outcomes
+Invoke-Step "Grade NFL shadow CLV & settled outcomes" @("$repoDir\scripts\grade_nfl_shadow_clv.py")
+
+"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] DONE" | Tee-Object -FilePath $logFile -Append
+exit 0
