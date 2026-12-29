@@ -354,6 +354,20 @@ def test_xfg_and_xpunt_skill_rating_physics() -> None:
     assert pu_oos["n_punts"] == 40
     assert p_df.iloc[0]["player_id"] == "P_ELITE"
 
+    # Empirical-Bayes DerSimonian-Laird k_prior physics: strong true skill spread -> smaller k_prior than pure noise!
+    from gridiron_py.skill_models import estimate_eb_k_prior
+    eb_sig = pd.DataFrame({
+        "pid": np.repeat([f"P{i}" for i in range(12)], 40),
+        "val": np.concatenate([rng.normal(loc=(i - 5.5) * 0.6, scale=1.0, size=40) for i in range(12)]),
+    })
+    eb_noise = pd.DataFrame({
+        "pid": np.repeat([f"P{i}" for i in range(12)], 40),
+        "val": rng.normal(loc=0.0, scale=1.0, size=480),
+    })
+    k_sig = estimate_eb_k_prior(eb_sig, "pid", "val", min_n=15)
+    k_noise = estimate_eb_k_prior(eb_noise, "pid", "val", min_n=15)
+    assert k_sig < k_noise and k_sig < 15.0 and k_noise > 80.0
+
 
 def test_real_nflverse_e2e_oos() -> None:
     pw_p = NFL_CACHE_DIR / "nfl_player_week_all.parquet"

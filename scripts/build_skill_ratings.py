@@ -54,7 +54,7 @@ def build_all_skill_ratings(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str
 
     # Combined OL leaderboard (Run-Blocking + Pass-Protection!)
     ol_comb = ol_run_df.merge(
-        ol_pass_df[["player_id", "pass_snaps_eff", "ol_passpro_oe_pct", "ol_passpro_pts_per_game"]],
+        ol_pass_df[["player_id", "pass_snaps_eff", "ol_passpro_epa_per_snap", "ol_passpro_pts_per_game"]],
         on="player_id", how="outer",
     )
     ol_comb["ol_runblock_pts_per_game"] = ol_comb["ol_runblock_pts_per_game"].fillna(0.0)
@@ -107,14 +107,15 @@ def build_all_skill_ratings(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str
         print(f"\n=== {title} (Active 2025-26 Top {n}) ===")
         print(sub[cols].head(n).to_string(index=False))
 
-    _show("BEST KICKERS (xFG)", k_df, ["player_name", "kicks_eff", "avg_dist", "make_pct", "fgoe_pct", "fgoe_50p_pct", "fg_pts_oe_season"])
-    _show("BEST PUNTERS (xPunt)", p_df, ["player_name", "punts_eff", "avg_net_yds", "i20_pct", "net_yds_oe_per_punt", "punt_pts_oe_season"])
-    _show("BEST QBs (xComp + Pass EPA)", qb_df, ["player_name", "db_eff", "adot", "cpoe_pct", "sack_rate_pct", "pass_epa_oe_per_db", "qb_pass_pts_per_game"])
-    _show("BEST WRs/TEs (xComp + xYAC + Rec EPA)", wr_df, ["player_name", "position", "tgt_eff", "catch_oe_pct", "yac_oe_per_rec", "yds_per_snap", "wr_rec_pts_per_game"], n=10)
-    _show("BEST RBs (OL-Adjusted RYOE)", rb_df, ["player_name", "carries_eff", "ypc", "raw_ryoe_per_att", "ol_adj_ryoe_per_att", "rb_rush_pts_per_game"])
+    _show("BEST KICKERS (xFG, EB k_prior)", k_df, ["player_name", "kicks_eff", "avg_dist", "make_pct", "fgoe_pct", "fg_pts_oe_season", "fg_pts_oe_per_game"])
+    _show("BEST PUNTERS (xPunt, EB k_prior)", p_df, ["player_name", "punts_eff", "avg_net_yds", "i20_pct", "net_yds_oe_per_punt", "punt_pts_oe_season", "punt_pts_oe_per_game"])
+    _show("BEST QBs (Joint QB+WR Pass EPA & CPOE)", qb_df, ["player_name", "db_eff", "db_per_game", "cpoe_pct", "sack_rate_pct", "qb_epa_per_db", "qb_pass_pts_per_game"])
+    _show("BEST WRs/TEs (Joint QB+WR Pass EPA, CatchOE & YACOE)", wr_df, ["player_name", "position", "tgt_eff", "tgt_per_game", "catch_oe_pct", "yac_oe_per_rec", "wr_epa_per_tgt", "wr_rec_pts_per_game"], n=10)
+    _show("BEST RBs (OL-Adjusted RYOE * OLS EPA/yd)", rb_df, ["player_name", "carries_eff", "carries_per_game", "ypc", "ol_adj_ryoe_per_att", "rb_rush_pts_per_game"])
     _show("BEST RUN-BLOCKING OL (xRY 22-Man Attribution)", ol_run_df, ["player_name", "position", "run_snaps_eff", "ol_runblock_ryoe_per_snap", "ol_runblock_pts_per_game"])
-    _show("BEST PASS-BLOCKING OL (xDisrupt 22-Man Attribution)", ol_pass_df, ["player_name", "position", "pass_snaps_eff", "ol_passpro_oe_pct", "ol_passpro_pts_per_game"])
-    _show("BEST PASS-RUSHERS (EDGE/DL xDisrupt + Sack/QBHit)", def_rush_df, ["player_name", "position", "pass_snaps_eff", "sacks_eff", "qbhits_eff", "ind_disrupt_pct", "def_passrush_pts_per_game"])
+    _show("BEST PASS-BLOCKING OL (xDisrupt OLS-EPA Attribution)", ol_pass_df, ["player_name", "position", "pass_snaps_eff", "ol_passpro_epa_per_snap", "ol_passpro_pts_per_game"])
+    _show("BEST COMBINED OL (Run-Block + Pass-Pro Pts/g)", ol_comb, ["player_name", "position", "ol_runblock_pts_per_game", "ol_passpro_pts_per_game", "ol_total_pts_per_game"])
+    _show("BEST PASS-RUSHERS (EDGE/DL Bayesian-Prior Disruption EPA)", def_rush_df, ["player_name", "position", "pass_snaps_eff", "sacks_eff", "qbhits_eff", "def_passrush_epa_per_snap", "def_passrush_pts_per_game"])
     _show("BEST RUN-STOPPING FRONT-7 (xRY Attribution)", def_run_df, ["player_name", "position", "run_snaps_eff", "def_runstop_ryoe_per_snap", "def_runstop_pts_per_game"])
     return summary
 
