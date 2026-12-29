@@ -45,19 +45,48 @@ def _read_opt(cache_dir: pathlib.Path, fname: str) -> pd.DataFrame:
     return pd.read_parquet(p) if p.exists() else pd.DataFrame()
 
 
+def _build_latest_team_map(cache_dir: pathlib.Path) -> tuple[dict[str, str], dict[str, int]]:
+    """Build player_id -> (latest NFL team, latest season) from snap_counts + player_week."""
+    tm_map: dict[str, str] = {}
+    sea_map: dict[str, int] = {}
+    team_alias = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
+    for fname, id_col in (("nfl_snap_counts_all.parquet", "gsis_id"), ("nfl_player_week_all.parquet", "player_id")):
+        p = cache_dir / fname
+        if not p.exists():
+            continue
+        cols = [c for c in (id_col, "team", "season", "week") if c in pd.read_parquet(p, columns=None).columns[:0]] if False else None
+        try:
+            df = pd.read_parquet(p, columns=[id_col, "team", "season", "week"])
+        except Exception:
+            continue
+        df = df.dropna(subset=[id_col, "team"]).sort_values(["season", "week"]).drop_duplicates(id_col, keep="last")
+        for r in df.itertuples(index=False):
+            pid = str(getattr(r, id_col))
+            tm = team_alias.get(str(r.team), str(r.team))
+            sea = int(r.season)
+            if sea >= sea_map.get(pid, -1):
+                tm_map[pid] = tm
+                sea_map[pid] = sea
+    return tm_map, sea_map
+
+
 def build_itg_r2_parquets(
     cache_dir: pathlib.Path = NFL_CACHE_DIR,
     out_dir: pathlib.Path = OUT_DIR,
 ) -> dict[str, dict[str, Any]]:
     out_dir.mkdir(parents=True, exist_ok=True)
     summary: dict[str, dict[str, Any]] = {}
+    tm_map, sea_map = _build_latest_team_map(cache_dir)
 
     # 1) 22-Man Bayesian xRAPM v2
     xr = _read_opt(cache_dir, "nfl_xrapm_ratings.parquet")
     if not xr.empty:
+        xr = xr.copy()
+        xr["last_team"] = xr["player_id"].astype(str).map(tm_map).fillna("")
+        xr["last_season"] = xr["player_id"].astype(str).map(sea_map).fillna(2025).astype("int32")
         keep_xr = [
             c for c in (
-                "player_id", "player_name", "position", "side", "last_team", "team",
+                "player_id", "player_name", "position", "side", "last_team",
                 "last_season", "plays_eff", "xrapm_epv", "xrapm_pts_per_game",
                 "xrapm_pass", "xrapm_rush", "spm_prior",
             )
@@ -68,37 +97,41 @@ def build_itg_r2_parquets(
         xr_c.to_parquet(p, index=False, compression="zstd")
         summary[p.name] = {"rows": len(xr_c), "kb": round(p.stat().st_size / 1024.0, 1)}
 
-    # 2) Unified All-Position EB Skill Leaderboards (11 player skill tables -> 1 tidy table!)
-    skill_specs: list[tuple[str, str, str, str, str, str, str, str]] = [
-        ("nfl_skill_ratings_qb_passing.parquet", "QB Passing", "QB", "db_eff", "qb_pass_pts_per_game", "CPOE %", "cpoe_pct", "qb_epa_per_db"),
-        ("nfl_skill_ratings_wr_te_receiving.parquet", "WR/TE Receiving", "WR/TE", "tgt_eff", "rec_pts_per_game", "YAC OE", "yac_oe_per_rec", "wr_epa_per_tgt"),
-        ("nfl_skill_ratings_rb_rushing.parquet", "RB Rushing", "RB", "carries_eff", "rb_pts_per_game", "RYOE/car", "ryoe_per_carry", "rb_epa_per_carry"),
-        ("nfl_skill_ratings_ol_combined.parquet", "Offensive Line", "OL", "plays_eff", "ol_total_pts_per_game", "PassPro pts/g", "ol_passpro_pts_per_game", "ol_runblock_pts_per_game"),
-        ("nfl_skill_ratings_def_passrush.parquet", "Pass Rush (EDGE/IDL)", "DL/EDGE", "plays_eff", "passrush_pts_per_game", "Sack/Hit OE", "disrupt_sh_oe_pct", "hurry_oe_pct"),
-        ("nfl_skill_ratings_def_runstop.parquet", "Run Defense", "DEF", "plays_eff", "runstop_pts_per_game", "RYOE Allowed", "ryoe_allowed_per_run", "runstop_epa_per_run"),
-        ("nfl_skill_ratings_lb_combined.parquet", "Off-Ball LB (3-Part)", "LB", "plays_eff", "lb_total_pts_per_game", "Coverage pts/g", "lb_cov_pts_per_game", "lb_run_pts_per_game"),
-        ("nfl_skill_ratings_cb_coverage.parquet", "Cornerback Coverage", "CB", "plays_eff", "cb_total_pts_per_game", "Zone Cov pts/g", "cb_cov_pts_per_game", "cb_ballhawk_pts_per_game"),
-        ("nfl_skill_ratings_saf_combined.parquet", "Safety (Cov + Run)", "SAF", "plays_eff", "saf_total_pts_per_game", "Zone Cov pts/g", "saf_cov_pts_per_game", "saf_run_pts_per_game"),
-        ("nfl_skill_ratings_kickers.parquet", "Kickers (xFG)", "K", "kicks_eff", "fg_pts_oe_per_game", "FGOE %", "fgoe_pct", "avg_dist"),
-        ("nfl_skill_ratings_punters.parquet", "Punters (xPunt)", "P", "punts_eff", "punt_pts_oe_per_game", "Net Yds OE", "net_yds_oe_per_punt", "avg_net_yds"),
+    # 2) Unified All-Position EB Skill Leaderboards (ALL 11 player skill tables -> 1 tidy table!)
+    skill_specs: list[tuple[str, str, str, str | None, str, str, str, str, str, str]] = [
+        ("nfl_skill_ratings_qb_passing.parquet", "QB Passing", "QB", None, "db_eff", "qb_pass_pts_per_game", "CPOE %", "cpoe_pct", "EPA/DB", "qb_epa_per_db"),
+        ("nfl_skill_ratings_wr_te_receiving.parquet", "WR/TE Receiving", "WR", None, "tgt_eff", "wr_rec_pts_per_game", "Catch OE %", "catch_oe_pct", "YAC OE", "yac_oe_per_rec"),
+        ("nfl_skill_ratings_rb_rushing.parquet", "RB Rushing", "RB", None, "carries_eff", "rb_rush_pts_per_game", "OL-Adj RYOE", "ol_adj_ryoe_per_att", "YPC", "ypc"),
+        ("nfl_skill_ratings_ol_combined.parquet", "Offensive Line", "OL", "ol_slot", "pass_snaps_eff", "ol_total_pts_per_game", "PassPro pts/g", "ol_passpro_pts_per_game", "RunBlk pts/g", "ol_runblock_pts_per_game"),
+        ("nfl_skill_ratings_def_passrush.parquet", "Pass Rush (EDGE/IDL)", "EDGE", "def_slot", "pass_snaps_eff", "def_passrush_pts_per_game", "Sacks (eff)", "sacks_eff", "QB Hits (eff)", "qbhits_eff"),
+        ("nfl_skill_ratings_def_runstop.parquet", "Run Defense", "DL", "def_slot", "run_snaps_eff", "def_runstop_pts_per_game", "RYOE/snap", "def_runstop_ryoe_per_snap", "Snap Share", "def_snap_share"),
+        ("nfl_skill_ratings_lb_combined.parquet", "Off-Ball LB (3-Part)", "LB", "def_slot", "cov_snaps_eff", "lb_total_pts_per_game", "Cov pts/g", "lb_cov_pts_per_game", "Run pts/g", "lb_runstop_pts_per_game"),
+        ("nfl_skill_ratings_cb_coverage.parquet", "Cornerback Coverage", "CB", "def_slot", "cov_snaps_eff", "cov_pts_per_game", "INTs (eff)", "ints_eff", "PDs (eff)", "pds_eff"),
+        ("nfl_skill_ratings_saf_combined.parquet", "Safety (Cov + Run)", "SAF", "def_slot", "cov_snaps_eff", "saf_total_pts_per_game", "Cov pts/g", "saf_cov_pts_per_game", "Run pts/g", "saf_runstop_pts_per_game"),
+        ("nfl_skill_ratings_kickers.parquet", "Kickers (xFG)", "K", None, "kicks_eff", "fg_pts_oe_per_game", "FGOE %", "fgoe_pct", "Avg Dist", "avg_dist"),
+        ("nfl_skill_ratings_punters.parquet", "Punters (xPunt)", "P", None, "punts_eff", "punt_pts_oe_per_game", "Net Yds OE", "net_yds_oe_per_punt", "Avg Net", "avg_net_yds"),
     ]
     skill_frames: list[pd.DataFrame] = []
-    for fname, cat, def_pos, vol_col, pts_col, m1_lbl, m1_col, m2_col in skill_specs:
+    for fname, cat, def_pos, slot_col, vol_col, pts_col, m1_lbl, m1_col, m2_lbl, m2_col in skill_specs:
         df = _read_opt(cache_dir, fname)
         if df.empty or pts_col not in df.columns:
-            continue
+            raise ValueError(f"Missing expected skill parquet/column: {fname} ({pts_col})")
+        pids = df["player_id"].astype(str) if "player_id" in df.columns else pd.Series("", index=df.index)
+        pos_s = df[slot_col].fillna(df["position"]).astype(str) if (slot_col and slot_col in df.columns) else (
+            df["position"].astype(str) if "position" in df.columns else pd.Series(def_pos, index=df.index)
+        )
         sub = pd.DataFrame({
             "category": cat,
-            "player_id": df["player_id"].astype(str) if "player_id" in df.columns else "",
-            "player_name": df["player_name"].astype(str) if "player_name" in df.columns else "",
-            "position": df["position"].astype(str) if "position" in df.columns else def_pos,
-            "last_team": df["last_team"].astype(str) if "last_team" in df.columns else (df["team"].astype(str) if "team" in df.columns else ""),
+            "player_id": pids,
+            "player_name": df["player_name"].astype(str),
+            "position": pos_s,
+            "last_team": pids.map(tm_map).fillna(""),
             "last_season": pd.to_numeric(df["last_season"], errors="coerce").fillna(2025).astype("int32") if "last_season" in df.columns else np.int32(2025),
             "volume_eff": pd.to_numeric(df[vol_col], errors="coerce").fillna(0.0) if vol_col in df.columns else 0.0,
             "pts_per_game": pd.to_numeric(df[pts_col], errors="coerce").fillna(0.0),
             "metric_1_label": m1_lbl,
             "metric_1_val": pd.to_numeric(df[m1_col], errors="coerce") if m1_col in df.columns else np.nan,
-            "metric_2_label": m2_col,
+            "metric_2_label": m2_lbl,
             "metric_2_val": pd.to_numeric(df[m2_col], errors="coerce") if m2_col in df.columns else np.nan,
         })
         skill_frames.append(sub)
