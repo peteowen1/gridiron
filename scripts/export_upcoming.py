@@ -1,0 +1,222 @@
+"""Export live upcoming NFL Match & 6-Prop Player Projections (Betting Hub / Sportsbet ready).
+
+Fits Champion v4 Match Model and v2 3-Family Player Props Engine (100% market-free) on all
+completed games, optionally enriches outdoor fixtures with live Open-Meteo kickoff forecasts,
+and writes:
+  - ``C:/dev/local_odds_cache/nfl/upcoming_nfl_match_predictions.json``
+  - ``C:/dev/local_odds_cache/nfl/upcoming_nfl_player_props.json``
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import sys
+import time
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+os.environ.setdefault("LOKY_MAX_CPU_COUNT", "4")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
+
+from gridiron_py import (
+    NFL_CACHE_DIR,
+    NFLPropConfig,
+    _build_causal_state_and_features,
+    build_causal_ridge_team_ratings,
+    build_expanding_match_script,
+    build_nfl_match_features,
+    build_upcoming_player_features,
+    fetch_openmeteo_kickoff_forecast,
+    fit_nfl_match_model,
+    fit_nfl_player_prop_models,
+    is_stadium_enclosed,
+    predict_upcoming_props,
+)
+
+
+def _opt_parquet(cache_dir: pathlib.Path, name: str) -> pd.DataFrame | None:
+    p = cache_dir / name
+    return pd.read_parquet(p) if p.exists() else None
+
+
+def export_upcoming_nfl(
+    *,
+    cache_dir: pathlib.Path = NFL_CACHE_DIR,
+    live_weather: bool = False,
+    max_days_ahead: int = 14,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    games = pd.read_parquet(cache_dir / "games.parquet")
+    pw = pd.read_parquet(cache_dir / "nfl_player_week_all.parquet")
+    snaps = _opt_parquet(cache_dir, "nfl_snap_counts_all.parquet")
+    injs = _opt_parquet(cache_dir, "nfl_injuries_all.parquet")
+    pbp_t = _opt_parquet(cache_dir, "nfl_pbp_team_game.parquet")
+    pbp_p = _opt_parquet(cache_dir, "nfl_pbp_player_game.parquet")
+    players = _opt_parquet(cache_dir, "players.parquet")
+    ngs_p = _opt_parquet(cache_dir, "ngs_passing.parquet")
+    ngs_ru = _opt_parquet(cache_dir, "ngs_rushing.parquet")
+    ngs_re = _opt_parquet(cache_dir, "ngs_receiving.parquet")
+    dcharts = _opt_parquet(cache_dir, "nfl_depth_charts_all.parquet")
+    xrapm_asof = _opt_parquet(cache_dir, "nfl_xrapm_by_season_asof.parquet")
+
+    # 1) Build match features including upcoming unplayed games (Match v6 with W1-6 Bottom-Up Roster Blend)
+    mdf_all = build_nfl_match_features(
+        games, player_week=pw, pbp_team_game=pbp_t,
+        injuries=injs, snap_counts=snaps, xrapm_asof=xrapm_asof,
+        depth_charts=dcharts, min_season=2018, include_upcoming=True,
+    )
+    comp = mdf_all[mdf_all["actual_margin"].notna()].copy()
+    max_season = int(comp["season"].max())
+    up_mask = mdf_all["actual_margin"].isna()
+    up_mdf = mdf_all[up_mask].copy()
+
+    # Optional live Open-Meteo kickoff forecasts for outdoor fixtures
+    wx_overrides: dict[str, dict[str, Any]] = {}
+    if live_weather and not up_mdf.empty:
+        now_dt = pd.Timestamp.now().normalize()
+        for r in up_mdf.itertuples(index=False):
+            gid = str(r.game_id)
+            days_out = (pd.Timestamp(r.gameday_dt) - now_dt).days
+            if -1 <= days_out <= max_days_ahead:
+                fc = fetch_openmeteo_kickoff_forecast(
+                    str(r.home_team), pd.Timestamp(r.gameday_dt).strftime("%Y-%m-%d"), str(r.gametime)
+                )
+                if fc is not None:
+                    wx_overrides[gid] = fc
+                    if not is_stadium_enclosed(r.roof, str(r.home_team)):
+                        w = float(np.clip(fc["wind_mph"], 0.0, 35.0))
+                        t_f = float(fc["temp_f"])
+                        idx = up_mdf.index[up_mdf["game_id"] == gid]
+                        up_mdf.loc[idx, "outdoor_wind"] = w
+                        up_mdf.loc[idx, "wind_excess"] = max(0.0, w - 10.0)
+                        up_mdf.loc[idx, "outdoor_cold"] = max(0.0, 40.0 - t_f)
+
+    # Fit Champion v4 Match Model on ALL completed games through max_season
+    mm = fit_nfl_match_model(mdf_all, train_min_season=2018, train_max_season=max_season)
+
+    match_records: list[dict[str, Any]] = []
+    up_script_rows: list[dict[str, Any]] = []
+    if not up_mdf.empty:
+        comp_up = mm.predict_components(up_mdf)
+        for i, r in enumerate(up_mdf.itertuples(index=False)):
+            gid = str(r.game_id)
+            ptot = float(comp_up["pred_total"][i])
+            pmgn = float(comp_up["pred_margin"][i])
+            pwp = float(comp_up["home_win_prob"][i])
+            msd = float(comp_up["margin_sigma"][i])
+            tsd = float(comp_up["total_sigma"][i])
+            up_script_rows.append({"game_id": gid, "pred_total": ptot, "pred_margin": pmgn})
+
+            tl = float(r.total_line) if pd.notna(r.total_line) else None
+            sl = float(r.spread_line) if pd.notna(r.spread_line) else None
+            p_over = float(mm.predict_over_prob(up_mdf.iloc[i : i + 1], tl)[0]) if tl is not None else None
+            p_cov = float(mm.predict_cover_prob(up_mdf.iloc[i : i + 1], sl)[0]) if sl is not None else None
+
+            wx_info = wx_overrides.get(gid) or {
+                "wind_mph": round(float(r.outdoor_wind), 1),
+                "temp_f": None,
+                "source": "dome_fixed" if r.is_dome > 0.5 else "nflverse_default",
+            }
+            match_records.append({
+                "game_id": gid,
+                "season": int(r.season),
+                "week": int(r.week),
+                "game_type": str(r.game_type),
+                "gameday": pd.Timestamp(r.gameday_dt).strftime("%Y-%m-%d"),
+                "gametime_et": str(r.gametime),
+                "home_team": str(r.home_team),
+                "away_team": str(r.away_team),
+                "market_free": True,
+                "pred_margin": round(pmgn, 2),
+                "margin_sigma": round(msd, 2),
+                "pred_total": round(ptot, 2),
+                "total_sigma": round(tsd, 2),
+                "home_win_prob": round(pwp, 4),
+                "away_win_prob": round(1.0 - pwp, 4),
+                "fair_home_ml": round(1.0 / max(0.005, pwp), 2),
+                "fair_away_ml": round(1.0 / max(0.005, 1.0 - pwp), 2),
+                "vegas_spread_line": sl,
+                "vegas_total_line": tl,
+                "vegas_home_wp": round(float(r.vegas_home_wp), 4) if pd.notna(r.vegas_home_wp) else None,
+                "model_home_cover_prob": round(p_cov, 4) if p_cov is not None else None,
+                "model_over_prob": round(p_over, 4) if p_over is not None else None,
+                "is_dome": bool(r.is_dome > 0.5),
+                "weather": wx_info,
+            })
+
+    # 2) Build historical player features + latest causal state, fit 6-prop 3-family ensemble on all completed games
+    rr = build_causal_ridge_team_ratings(games, pbp_team_game=pbp_t, min_season=2018)
+    mscript_hist = build_expanding_match_script(mdf_all[mdf_all["actual_margin"].notna()])
+    mscript_full = pd.concat([mscript_hist, pd.DataFrame(up_script_rows)], ignore_index=True)
+
+    feat_hist, causal_state = _build_causal_state_and_features(
+        pw, games, snap_counts=snaps, injuries=injs,
+        config=NFLPropConfig(script_source="model", model_family="ensemble3"),
+        pbp_player_game=pbp_p, pbp_team_game=pbp_t, ridge_ratings=rr,
+        match_script_df=mscript_full, players_bio=players,
+        ngs_passing=ngs_p, ngs_rushing=ngs_ru, ngs_receiving=ngs_re,
+        depth_charts=dcharts, xrapm_asof=xrapm_asof,
+        return_state=True,
+    )
+    prop_models = fit_nfl_player_prop_models(
+        feat_hist, train_min_season=2019, train_max_season=max_season,
+        config=NFLPropConfig(script_source="model", model_family="ensemble3"),
+    )
+
+    up_games_raw = games[(games["season"] >= max_season) & games["home_score"].isna()].copy()
+    up_pfeat = build_upcoming_player_features(
+        up_games_raw, causal_state, ridge_ratings=rr,
+        match_script_df=mscript_full, weather_overrides=wx_overrides,
+        depth_charts=dcharts,
+    )
+    prop_records = predict_upcoming_props(prop_models, up_pfeat)
+
+    generated_at = pd.Timestamp.now("UTC").isoformat()
+    match_payload = {
+        "generated_at": generated_at,
+        "model_version": "gridiron_match_v5_xrapm_market_free",
+        "market_free": True,
+        "n_games": len(match_records),
+        "games": match_records,
+    }
+    prop_payload = {
+        "generated_at": generated_at,
+        "model_version": "gridiron_props_v2.3_ensemble3_market_free",
+        "market_free": True,
+        "n_games": int(up_games_raw["game_id"].nunique()) if not up_games_raw.empty else 0,
+        "n_projections": len(prop_records),
+        "projections": prop_records,
+    }
+
+    match_out = cache_dir / "upcoming_nfl_match_predictions.json"
+    prop_out = cache_dir / "upcoming_nfl_player_props.json"
+    match_out.write_text(json.dumps(match_payload, indent=2), encoding="utf-8")
+    prop_out.write_text(json.dumps(prop_payload, indent=2), encoding="utf-8")
+
+    return {
+        "match_out": str(match_out),
+        "prop_out": str(prop_out),
+        "n_games": len(match_records),
+        "n_prop_projections": len(prop_records),
+        "n_live_weather": len(wx_overrides),
+        "elapsed_sec": round(time.perf_counter() - t0, 1),
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Export upcoming NFL match and player-prop projections.")
+    ap.add_argument("--live-weather", action="store_true", help="Fetch live Open-Meteo kickoff forecasts for outdoor games.")
+    ap.add_argument("--cache-dir", type=pathlib.Path, default=NFL_CACHE_DIR)
+    args = ap.parse_args()
+
+    res = export_upcoming_nfl(cache_dir=args.cache_dir, live_weather=args.live_weather)
+    for k, v in res.items():
+        print(f"  {k:22s}: {v}")
+
+
+if __name__ == "__main__":
+    main()

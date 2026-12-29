@@ -1,51 +1,102 @@
-"""Unit tests for gridiron_py (strict causality, weather physics, teammate-out redistribution, E2E)."""
+"""Comprehensive test suite for gridiron_py.
+
+Verifies:
+  1. Strict zero-leakage causality (mutating Week N outcomes leaves Week <= N pre-game features bit-identical).
+  2. Strict market-free guarantee (mutating Vegas lines/odds leaves market-free Match & Prop predictions bit-identical).
+  3. Exact orientation symmetry of NFLMatchModel on neutral sites (margin antisymmetry, total invariance, WP sum == 1).
+  4. Domain-physics predictive distributions (NegBin, Zero-aware Gamma, Student-t, 7-pt GH quadrature, Power devigging).
+  5. Stadium roof/altitude/travel physics and live upcoming player prop exporter (excluding Out/Doubtful players).
+  6. Real local nflverse E2E OOS verification gate (all 6 props beat baseline, Match v4 physics invariants).
+"""
 from __future__ import annotations
 
-import pathlib
 import numpy as np
 import pandas as pd
 import pytest
 
 from gridiron_py import (
+    EP_CLASSES,
+    MARGIN_FEATS,
     NFL_CACHE_DIR,
+    NFLMatchConfig,
+    NFLPropConfig,
+    PROP_SPECS,
+    TOTAL_FEATS,
+    _build_causal_state_and_features,
+    add_epv_vars,
+    add_wpa_vars,
+    alt_line_ladder,
+    american_to_decimal,
     build_causal_nfl_player_features,
     build_nfl_match_features,
+    build_unified_rb_depth_lookup,
+    build_upcoming_player_features,
+    compute_player_epv_wpa_credit,
+    devig_power_pair,
+    evaluate_and_rate_kickers,
+    evaluate_and_rate_punters,
     evaluate_nfl_match_oos,
     evaluate_nfl_player_props_oos,
+    fit_dual_track_epv_model,
+    fit_dual_track_wp_model,
     fit_nfl_match_model,
     fit_nfl_player_prop_models,
+    fit_nfl_xrapm,
+    gamma_over_prob,
+    gh_integrated_win_prob,
+    is_stadium_enclosed,
+    negbin_over_prob,
+    normal_gamma_crps,
+    normal_gamma_over_prob,
     predict_over_prob,
+    predict_upcoming_props,
+    prepare_epv_plays,
+    travel_context,
 )
 
 
 def _synthetic_nfl():
     games = pd.DataFrame([
-        {"game_id": f"2024_0{w}_KC_BUF", "season": 2024, "week": w, "gameday": f"2024-09-{1+7*(w-1):02d}",
-         "home_team": "KC", "away_team": "BUF", "home_score": 27, "away_score": 21,
-         "roof": "outdoors", "wind": 18.0 if w == 3 else 4.0, "temp": 35.0 if w == 3 else 70.0,
-         "total_line": 48.5, "spread_line": 3.5, "home_rest": 7, "away_rest": 7, "div_game": 0,
-         "home_qb_id": "QB1", "away_qb_id": "QB2"}
+        {
+            "game_id": f"2024_0{w}_KC_BUF", "season": 2024, "week": w, "game_type": "REG",
+            "gameday": f"2024-09-{1 + 7 * (w - 1):02d}", "gametime": "13:00",
+            "home_team": "KC", "away_team": "BUF", "location": "Home",
+            "home_score": 27.0, "away_score": 21.0,
+            "roof": "outdoors", "wind": 18.0 if w == 3 else 4.0, "temp": 35.0 if w == 3 else 70.0,
+            "total_line": 48.5, "spread_line": 3.5, "home_moneyline": -180.0, "away_moneyline": 155.0,
+            "home_rest": 7, "away_rest": 7, "div_game": 0,
+            "home_qb_id": "QB1", "away_qb_id": "QB2", "home_qb_name": "QB One", "away_qb_name": "QB Two",
+        }
         for w in range(1, 5)
     ])
     pw = []
     for w in range(1, 5):
         gid = f"2024_0{w}_KC_BUF"
         pw.extend([
-            {"game_id": gid, "season": 2024, "week": w, "player_id": "QB1", "player_display_name": "QB One",
-             "position": "QB", "team": "KC", "opponent_team": "BUF", "passing_yards": 280.0, "rushing_yards": 20.0,
-             "receiving_yards": 0.0, "receptions": 0.0, "targets": 0.0, "carries": 4.0, "attempts": 34.0,
-             "rushing_tds": 0.0, "receiving_tds": 0.0, "target_share": 0.0, "wopr": 0.0, "passing_epa": 8.0},
-            {"game_id": gid, "season": 2024, "week": w, "player_id": "WR1", "player_display_name": "WR One",
-             "position": "WR", "team": "KC", "opponent_team": "BUF", "passing_yards": 0.0, "rushing_yards": 0.0,
-             "receiving_yards": 95.0, "receptions": 7.0, "targets": 10.0, "carries": 0.0, "attempts": 0.0,
-             "rushing_tds": 0.0, "receiving_tds": 1.0, "target_share": 0.30, "wopr": 0.65, "passing_epa": 0.0},
-            {"game_id": gid, "season": 2024, "week": w, "player_id": "WR2", "player_display_name": "WR Two",
-             "position": "WR", "team": "KC", "opponent_team": "BUF", "passing_yards": 0.0, "rushing_yards": 0.0,
-             "receiving_yards": 45.0, "receptions": 4.0, "targets": 6.0, "carries": 0.0, "attempts": 0.0,
-             "rushing_tds": 0.0, "receiving_tds": 0.0, "target_share": 0.18, "wopr": 0.38, "passing_epa": 0.0},
+            {
+                "game_id": gid, "season": 2024, "week": w, "player_id": "QB1", "player_display_name": "QB One",
+                "position": "QB", "team": "KC", "opponent_team": "BUF", "passing_yards": 280.0, "passing_tds": 2.0,
+                "rushing_yards": 20.0, "receiving_yards": 0.0, "receptions": 0.0, "targets": 0.0, "carries": 4.0,
+                "attempts": 34.0, "sacks_suffered": 2.0, "rushing_tds": 0.0, "receiving_tds": 0.0,
+                "target_share": 0.0, "air_yards_share": 0.0, "wopr": 0.0, "passing_epa": 8.0, "rushing_epa": 1.0,
+            },
+            {
+                "game_id": gid, "season": 2024, "week": w, "player_id": "WR1", "player_display_name": "WR One",
+                "position": "WR", "team": "KC", "opponent_team": "BUF", "passing_yards": 0.0, "passing_tds": 0.0,
+                "rushing_yards": 0.0, "receiving_yards": 95.0, "receptions": 7.0, "targets": 10.0, "carries": 0.0,
+                "attempts": 0.0, "sacks_suffered": 0.0, "rushing_tds": 0.0, "receiving_tds": 1.0,
+                "target_share": 0.30, "air_yards_share": 0.38, "wopr": 0.65, "passing_epa": 0.0, "rushing_epa": 0.0,
+            },
+            {
+                "game_id": gid, "season": 2024, "week": w, "player_id": "WR2", "player_display_name": "WR Two",
+                "position": "WR", "team": "KC", "opponent_team": "BUF", "passing_yards": 0.0, "passing_tds": 0.0,
+                "rushing_yards": 0.0, "receiving_yards": 45.0, "receptions": 4.0, "targets": 6.0, "carries": 0.0,
+                "attempts": 0.0, "sacks_suffered": 0.0, "rushing_tds": 0.0, "receiving_tds": 0.0,
+                "target_share": 0.18, "air_yards_share": 0.22, "wopr": 0.38, "passing_epa": 0.0, "rushing_epa": 0.0,
+            },
         ])
     inj = pd.DataFrame([
-        {"season": 2024, "week": 4, "team": "KC", "gsis_id": "WR1", "report_status": "Out"}
+        {"season": 2024, "week": 4, "team": "KC", "gsis_id": "WR1", "report_status": "Out", "practice_status": "Did Not Participate In Practice"}
     ])
     return pd.DataFrame(pw), games, inj
 
@@ -57,17 +108,286 @@ def test_strict_causality_and_teammate_out_redistribution() -> None:
     # Mutate Week 4 outcomes heavily -> Week 1..3 & Week 4 pre-game features MUST be bit-for-bit identical!
     pw_mut = pw.copy()
     pw_mut.loc[pw_mut["week"] == 4, "receiving_yards"] = 999.0
+    pw_mut.loc[pw_mut["week"] == 4, "passing_yards"] = 888.0
     f2 = build_causal_nfl_player_features(pw_mut, games, injuries=inj)
     w4_1 = f1[(f1["week"] == 4) & (f1["player_id"] == "WR2")].iloc[0]
     w4_2 = f2[(f2["week"] == 4) & (f2["player_id"] == "WR2")].iloc[0]
     assert w4_1["receiving_yards_fast"] == w4_2["receiving_yards_fast"]
-    # WR1 is Out in Week 4 -> WR2 must see missing_team_tshare > 0!
-    assert w4_1["missing_team_tshare"] > 0.10
-    assert f1[(f1["week"] == 3) & (f1["player_id"] == "WR2")].iloc[0]["missing_team_tshare"] == 0.0
+    assert w4_1["passing_yards_fast"] == w4_2["passing_yards_fast"]
+    # WR1 played recently & is Out in Week 4 -> WR2 must see newly-out missing_team_tshare > 0.10!
+    assert w4_1["missing_team_tshare_recent"] > 0.10
+    assert f1[(f1["week"] == 3) & (f1["player_id"] == "WR2")].iloc[0]["missing_team_tshare_recent"] == 0.0
 
 
-def test_over_prob_monotonicity() -> None:
+def test_match_causality_and_market_free_invariance() -> None:
+    pw, games, _ = _synthetic_nfl()
+    m1 = build_nfl_match_features(games, player_week=pw, min_season=2024)
+
+    # Mutate Week 4 score AND all Vegas closing lines -> pre-game model features MUST be bit-identical!
+    g_mut = games.copy()
+    g_mut.loc[g_mut["week"] == 4, "home_score"] = 99.0
+    g_mut["total_line"] = 99.5
+    g_mut["spread_line"] = -25.0
+    g_mut["home_moneyline"] = 500.0
+    m2 = build_nfl_match_features(g_mut, player_week=pw, min_season=2024)
+
+    for col in (*MARGIN_FEATS, *TOTAL_FEATS):
+        np.testing.assert_allclose(m1[col].to_numpy(float), m2[col].to_numpy(float), rtol=0, atol=1e-12)
+
+
+def test_match_model_exact_orientation_symmetry() -> None:
+    # Build synthetic multi-game dataset and fit NFLMatchModel, then verify H<->A swap on neutral site!
+    rng = np.random.default_rng(7)
+    n = 120
+    rows = []
+    teams = ["KC", "BUF", "BAL", "SF", "DET", "PHI"]
+    for i in range(n):
+        ht = teams[i % len(teams)]
+        at = teams[(i + 1 + (i // len(teams))) % len(teams)]
+        if ht == at:
+            at = teams[(teams.index(at) + 1) % len(teams)]
+        rows.append({
+            "game_id": f"2024_{i:03d}_{at}_{ht}", "season": 2024, "week": 1 + (i % 16), "game_type": "REG",
+            "gameday": (pd.Timestamp("2024-09-01") + pd.Timedelta(days=int(i // 6) * 7)).strftime("%Y-%m-%d"),
+            "gametime": "13:00", "home_team": ht, "away_team": at, "location": "Home",
+            "home_score": float(max(0, round(24 + rng.normal(0, 9)))),
+            "away_score": float(max(0, round(21 + rng.normal(0, 9)))),
+            "roof": "outdoors", "wind": float(rng.uniform(0, 20)), "temp": float(rng.uniform(30, 80)),
+            "total_line": 45.0, "spread_line": 2.5, "home_moneyline": -135.0, "away_moneyline": 115.0,
+            "home_rest": 7, "away_rest": 7, "div_game": 0, "home_qb_id": f"QB_{ht}", "away_qb_id": f"QB_{at}",
+        })
+    gdf = pd.DataFrame(rows)
+    mdf = build_nfl_match_features(gdf, min_season=2024)
+    mdl = fit_nfl_match_model(mdf, train_min_season=2024, train_max_season=2024)
+
+    # Create a neutral-site pair (A vs B) and its exact mirror (B vs A)
+    r_ab = mdf.iloc[-1:].copy()
+    r_ab["is_home_adv"] = 0.0
+    r_ba = r_ab.copy()
+    for c in MARGIN_FEATS:
+        r_ba[c] = -r_ab[c]
+
+    c_ab = mdl.predict_components(r_ab)
+    c_ba = mdl.predict_components(r_ba)
+    assert abs(float(c_ab["pred_margin"][0]) + float(c_ba["pred_margin"][0])) < 1e-10
+    assert abs(float(c_ab["pred_total"][0]) - float(c_ba["pred_total"][0])) < 1e-10
+    assert abs(float(c_ab["home_win_prob"][0]) + float(c_ba["home_win_prob"][0]) - 1.0) < 1e-10
+
+
+def test_distributions_and_power_devigging() -> None:
     assert predict_over_prob(70.0, 25.0, 55.5) > predict_over_prob(70.0, 25.0, 70.5) > predict_over_prob(70.0, 25.0, 85.5)
+    assert float(gamma_over_prob(55.0, 28.0, 24.5)) > float(gamma_over_prob(55.0, 28.0, 49.5)) > float(gamma_over_prob(55.0, 28.0, 74.5))
+    assert float(normal_gamma_over_prob(60.0, 30.0, 39.5)) > float(normal_gamma_over_prob(60.0, 30.0, 59.5)) > float(normal_gamma_over_prob(60.0, 30.0, 79.5))
+    assert float(normal_gamma_crps(np.array([62.0]), np.array([60.0]), np.array([28.0]))[0]) > 0.0
+    assert float(negbin_over_prob(4.5, 8.0, 2.5)) > float(negbin_over_prob(4.5, 8.0, 4.5)) > float(negbin_over_prob(4.5, 8.0, 6.5))
+
+    lad = alt_line_ladder("receiving_yards", 62.0, 30.0)
+    vals = list(lad.values())
+    assert len(vals) >= 5 and all(vals[i] >= vals[i + 1] for i in range(len(vals) - 1))
+
+    # GH quadrature symmetry around 0 margin
+    p0 = float(gh_integrated_win_prob(np.array([0.0]), np.array([12.0]), np.array([3.0]), df=14.0, line=0.0)[0])
+    assert abs(p0 - 0.5) < 1e-9
+
+    # Power devigging sums to 1.0 and removes vig cleanly
+    d_h = american_to_decimal(-110.0)
+    d_a = american_to_decimal(-110.0)
+    p_h = float(devig_power_pair(d_h, d_a))
+    assert abs(p_h - 0.5) < 1e-6
+    p_fav = float(devig_power_pair(american_to_decimal(-200.0), american_to_decimal(170.0)))
+    p_dog = float(devig_power_pair(american_to_decimal(170.0), american_to_decimal(-200.0)))
+    assert abs((p_fav + p_dog) - 1.0) < 1e-6 and 0.60 < p_fav < 0.67
+
+
+def test_weather_and_upcoming_exporter_smoke() -> None:
+    assert is_stadium_enclosed("dome", "DET") is True
+    assert is_stadium_enclosed("closed", "DAL") is True
+    assert is_stadium_enclosed("outdoors", "BUF") is False
+    tc = travel_context("DEN", "MIA", "Home")
+    assert tc["altitude_km"] > 1.5 and tc["travel_miles"] > 1.5 and tc["is_neutral"] == 0.0
+
+    # Upcoming player features must exclude players listed Out for the upcoming week
+    pw, games, inj = _synthetic_nfl()
+    _, state = _build_causal_state_and_features(pw, games, injuries=inj, return_state=True)
+    up_g = pd.DataFrame([{
+        "game_id": "2024_05_BUF_KC", "season": 2024, "week": 5, "gameday": "2024-09-29",
+        "home_team": "KC", "away_team": "BUF", "roof": "outdoors", "wind": 8.0, "temp": 65.0,
+        "home_rest": 7, "away_rest": 7, "home_qb_id": "QB1", "away_qb_id": "QB2",
+    }])
+    state["out_by_swt"][(2024, 5, "KC")].add("WR1")
+    up_f = build_upcoming_player_features(up_g, state)
+    assert "WR2" in set(up_f["player_id"])
+    assert "WR1" not in set(up_f["player_id"])
+
+
+def test_epv_wpa_and_player_credit_invariants() -> None:
+    # Synthetic multi-play games verifying 7-class simplex, delta_epv_geo sign, wp_neutral monotonicity, and air/YAC credit split
+    rng = np.random.default_rng(123)
+    rows = []
+    for g in range(1, 35):
+        gid = f"2024_01_A{g}_B{g}"
+        h_won = 1 if g % 2 == 0 else 0
+        hs, as_ = (24.0, 17.0) if h_won else (14.0, 27.0)
+        for pid in range(1, 25):
+            is_h = (pid % 6) < 3
+            pos = f"B{g}" if is_h else f"A{g}"
+            dfn = f"A{g}" if is_h else f"B{g}"
+            sd = float((pid - 12) * (1 if h_won else -1)) * (1 if is_h else -1)
+            scored_td = (pid == 24)
+            rows.append({
+                "game_id": gid, "play_id": float(pid * 10), "season": 2024, "week": 1,
+                "qtr": 1 + (pid // 7), "game_half": "Half1" if pid <= 12 else "Half2",
+                "home_team": f"B{g}", "away_team": f"A{g}", "posteam": pos, "defteam": dfn,
+                "play_type": "pass" if pid % 2 == 0 else "run",
+                "down": 1 + (pid % 4), "ydstogo": float(rng.integers(1, 16)),
+                "yardline_100": float(rng.integers(5, 90)), "goal_to_go": 0.0,
+                "yards_gained": 20.0 if scored_td else float(rng.integers(-3, 18)),
+                "half_seconds_remaining": float(max(10, 1800 - (pid % 12) * 140)),
+                "game_seconds_remaining": float(max(10, 3600 - pid * 140)),
+                "posteam_timeouts_remaining": 3.0, "defteam_timeouts_remaining": 3.0,
+                "score_differential": sd, "posteam_score": 10.0, "defteam_score": 10.0 - sd,
+                "posteam_score_post": 16.0 if scored_td else 10.0, "defteam_score_post": 10.0 - sd,
+                "home_score": hs, "away_score": as_, "total_home_score": hs, "total_away_score": as_,
+                "home_opening_kickoff": 1.0, "roof": "outdoors", "wind": 5.0, "temp": 65.0,
+                "complete_pass": 1.0 if pid % 2 == 0 else 0.0, "sack": 0.0, "interception": 0.0,
+                "air_yards": 10.0, "passer_player_id": f"QB_{pos}", "receiver_player_id": f"WR_{pos}",
+                "rusher_player_id": f"RB_{pos}", "solo_tackle_1_player_id": f"LB_{dfn}",
+            })
+    pbp = pd.DataFrame(rows)
+    plays = prepare_epv_plays(pbp)
+    epv_m = fit_dual_track_epv_model(plays, train_max_season=2024, fit_full_track=False)
+    plays = add_epv_vars(plays, epv_m)
+    prob_sums = plays[[f"epv_p_{c}" for c in EP_CLASSES]].sum(axis=1).to_numpy(float)
+    np.testing.assert_allclose(prob_sums, 1.0, atol=1e-6)
+    # Scoring a TD on the last play must yield positive delta_epv_geo (epv_after == +7)
+    td_plays = plays[plays["_play_pos_pts"] == 7.0]
+    assert (td_plays["epv_geo_after"] == 7.0).all() and (td_plays["delta_epv_geo"] > 0.0).all()
+
+    wp_m = fit_dual_track_wp_model(plays, train_max_season=2024, fit_full_track=False)
+    plays = add_wpa_vars(plays, wp_m)
+    assert plays["wp_neutral"].between(0.001, 0.999).all()
+    # Monotonicity check: +14 score lead must have >= WP than -14 deficit in identical state!
+    probe = plays.iloc[:2].copy()
+    probe["score_differential"] = [-14.0, 14.0]
+    probe["exp_score_diff"] = probe["score_differential"] + probe["epv_geo"]
+    probe["exp_score_diff_time_ratio"] = probe["exp_score_diff"] / np.sqrt((probe["game_seconds_remaining"] + 60.0) / 3600.0)
+    wp_pair = wp_m.predict_wp_neutral(probe)
+    assert wp_pair[1] >= wp_pair[0]
+
+    # Air/YAC credit split must sum exactly to total offensive delta_epv_geo on pass+run plays!
+    cred = compute_player_epv_wpa_credit(plays)
+    off_sum = cred["epv_pass"].sum() + cred["epv_rec"].sum() + cred["epv_rush"].sum()
+    np.testing.assert_allclose(off_sum, plays["delta_epv_geo"].sum(), rtol=1e-5, atol=1e-5)
+
+
+def test_unified_rb_depth_chart_schema_and_causality() -> None:
+    games = pd.DataFrame([
+        {"game_id": "2024_05_SF_ARI", "season": 2024, "week": 5, "gameday": "2024-10-06", "home_team": "SF", "away_team": "ARI"},
+        {"game_id": "2025_01_SF_SEA", "season": 2025, "week": 1, "gameday": "2025-09-07", "home_team": "SEA", "away_team": "SF"},
+    ])
+    dc = pd.DataFrame([
+        # 2018-2024 schema (must ignore KR rank=1 and keep RB rank=1/2!)
+        {"season": 2024.0, "week": 5.0, "club_code": "SF", "depth_position": "KR", "depth_team": "1", "gsis_id": "RB_RET", "dt": None, "team": None, "pos_abb": None, "pos_rank": np.nan},
+        {"season": 2024.0, "week": 5.0, "club_code": "SF", "depth_position": "RB", "depth_team": "1", "gsis_id": "RB_1", "dt": None, "team": None, "pos_abb": None, "pos_rank": np.nan},
+        {"season": 2024.0, "week": 5.0, "club_code": "SF", "depth_position": "RB", "depth_team": "2", "gsis_id": "RB_2", "dt": None, "team": None, "pos_abb": None, "pos_rank": np.nan},
+        # 2025-2026 schema: snapshot BEFORE gameday must be used; snapshot ON/AFTER gameday must be ignored!
+        {"season": np.nan, "week": np.nan, "club_code": None, "depth_position": None, "depth_team": None, "gsis_id": "RB_1", "dt": "2025-09-05T12:00:00Z", "team": "SF", "pos_abb": "RB", "pos_rank": 1.0},
+        {"season": np.nan, "week": np.nan, "club_code": None, "depth_position": None, "depth_team": None, "gsis_id": "RB_2", "dt": "2025-09-05T12:00:00Z", "team": "SF", "pos_abb": "RB", "pos_rank": 2.0},
+        {"season": np.nan, "week": np.nan, "club_code": None, "depth_position": None, "depth_team": None, "gsis_id": "RB_LEAK", "dt": "2025-09-08T12:00:00Z", "team": "SF", "pos_abb": "RB", "pos_rank": 1.0},
+    ])
+    lk = build_unified_rb_depth_lookup(dc, games)
+    assert lk[("2024_05_SF_ARI", "SF")] == {"RB_1": 1, "RB_2": 2}
+    assert lk[("2025_01_SF_SEA", "SF")] == {"RB_1": 1, "RB_2": 2}
+    assert "RB_LEAK" not in lk[("2025_01_SF_SEA", "SF")]
+
+
+def test_xfg_and_xpunt_skill_rating_physics() -> None:
+    # Synthetic FG + Punt test verifying distance/altitude physics and that perfect kicker/punter rank #1
+    from gridiron_py.skill_models import _enrich_env_columns
+
+    rng = np.random.default_rng(99)
+    rows = []
+    for i in range(180):
+        sea = 2024 if i < 140 else 2025
+        dist = float(rng.integers(24, 58))
+        is_elite = (i % 2 == 0)
+        p_true = 1.0 / (1.0 + np.exp((dist - (54.0 if is_elite else 42.0)) / 6.0))
+        made = "made" if rng.random() < p_true else "missed"
+        rows.append({
+            "game_id": f"{sea}_01_A_B_{i}", "play_id": float(i), "season": sea, "week": 1,
+            "game_date": f"{sea}-10-01", "home_team": "DEN" if i % 3 == 0 else "KC", "away_team": "BUF",
+            "posteam": "KC", "defteam": "BUF", "play_type": "field_goal",
+            "roof": "outdoors", "surface": "grass", "wind": 5.0, "temp": 65.0,
+            "kick_distance": dist, "field_goal_result": made,
+            "kicker_player_id": "K_ELITE" if is_elite else "K_AVG",
+            "kicker_player_name": "Elite Kicker" if is_elite else "Avg Kicker",
+            "score_differential": 0.0, "game_seconds_remaining": 1200.0,
+        })
+    for i in range(180):
+        sea = 2024 if i < 140 else 2025
+        yl = float(rng.integers(45, 90))
+        is_elite = (i % 2 == 0)
+        kdist = float(np.clip((52.0 if is_elite else 42.0) + rng.normal(0, 4.0), 25.0, min(72.0, yl - 3.0)))
+        rows.append({
+            "game_id": f"{sea}_01_A_B_P{i}", "play_id": float(i + 500), "season": sea, "week": 1,
+            "game_date": f"{sea}-10-01", "home_team": "KC", "away_team": "BUF",
+            "posteam": "KC", "defteam": "BUF", "play_type": "punt",
+            "roof": "outdoors", "surface": "grass", "wind": 5.0, "temp": 65.0,
+            "yardline_100": yl, "kick_distance": kdist, "return_yards": 3.0,
+            "punt_blocked": 0.0, "touchback": 0.0, "punt_inside_twenty": 1.0 if (yl - kdist) <= 20.0 else 0.0,
+            "punter_player_id": "P_ELITE" if is_elite else "P_AVG",
+            "punter_player_name": "Elite Punter" if is_elite else "Avg Punter",
+        })
+    pbp_s = _enrich_env_columns(pd.DataFrame(rows))
+    fg_m, fg_oos, k_df = evaluate_and_rate_kickers(pbp_s, train_max_season=2024)
+    assert fg_oos["n_kicks"] == 40
+    # 30-yard FG must have higher make probability than 55-yard FG!
+    probe = pbp_s[pbp_s["play_type"] == "field_goal"].iloc[:2].copy()
+    probe["kick_distance"] = [30.0, 55.0]
+    probe["kick_dist_sq"] = (probe["kick_distance"] - 40.0) ** 2
+    probe["is_late_close"] = 0.0
+    p_fg = fg_m.predict_prob(probe)
+    assert p_fg[0] > p_fg[1]
+    assert k_df.iloc[0]["player_id"] == "K_ELITE"
+
+    _, pu_oos, p_df = evaluate_and_rate_punters(pbp_s, train_max_season=2024)
+    assert pu_oos["n_punts"] == 40
+    assert p_df.iloc[0]["player_id"] == "P_ELITE"
+
+    # Empirical-Bayes DerSimonian-Laird k_prior physics: strong true skill spread -> smaller k_prior than pure noise!
+    from gridiron_py.skill_models import estimate_eb_k_prior
+    eb_sig = pd.DataFrame({
+        "pid": np.repeat([f"P{i}" for i in range(12)], 40),
+        "val": np.concatenate([rng.normal(loc=(i - 5.5) * 0.6, scale=1.0, size=40) for i in range(12)]),
+    })
+    eb_noise = pd.DataFrame({
+        "pid": np.repeat([f"P{i}" for i in range(12)], 40),
+        "val": rng.normal(loc=0.0, scale=1.0, size=480),
+    })
+    k_sig = estimate_eb_k_prior(eb_sig, "pid", "val", min_n=15)
+    k_noise = estimate_eb_k_prior(eb_noise, "pid", "val", min_n=15)
+    assert k_sig < k_noise and k_sig < 15.0 and k_noise > 80.0
+
+    # Directional OL gap-weighting physics: sum(weights) == 5.0 and left-end run loads heaviest on LT > LG > C > RG > RT!
+    from gridiron_py.skill_models import _ol_gap_weights, build_position_slot_maps
+    ol_ids = ["OL_LT", "OL_LG", "OL_C", "OL_RG", "OL_RT"]
+    car_slots = {"OL_LT": "LT", "OL_LG": "LG", "OL_C": "C", "OL_RG": "RG", "OL_RT": "RT"}
+    w_left = _ol_gap_weights(ol_ids, 2024, "left", "end", {}, car_slots, alpha=1.2)
+    np.testing.assert_allclose(sum(w_left), 5.0, atol=1e-6)
+    assert w_left[0] > w_left[1] > w_left[2] > w_left[3] > w_left[4]
+    # EDGE vs OFFBALL_LB empirical separation on OLB/LB base positions
+    bio = pd.DataFrame([
+        {"gsis_id": "P_EDGE", "display_name": "Star Edge", "position": "LB"},
+        {"gsis_id": "P_ILB", "display_name": "Star ILB", "position": "LB"},
+        {"gsis_id": "P_CB", "display_name": "Star CB", "position": "CB"},
+    ])
+    pw_s = pd.DataFrame([
+        {"player_id": "P_EDGE", "def_sacks": 18.0, "def_qb_hits": 35.0, "def_tackles_solo": 35.0, "def_pass_defended": 2.0},
+        {"player_id": "P_ILB", "def_sacks": 2.0, "def_qb_hits": 5.0, "def_tackles_solo": 95.0, "def_pass_defended": 10.0},
+        {"player_id": "P_CB", "def_sacks": 0.0, "def_qb_hits": 0.0, "def_tackles_solo": 45.0, "def_pass_defended": 18.0},
+    ])
+    _, _, role_m, _ = build_position_slot_maps(None, bio, pw_s)
+    assert role_m["P_EDGE"] == "EDGE" and role_m["P_ILB"] == "OFFBALL_LB" and role_m["P_CB"] == "CB"
 
 
 def test_real_nflverse_e2e_oos() -> None:
@@ -79,16 +399,37 @@ def test_real_nflverse_e2e_oos() -> None:
     games = pd.read_parquet(g_p)
     snaps = pd.read_parquet(NFL_CACHE_DIR / "nfl_snap_counts_all.parquet") if (NFL_CACHE_DIR / "nfl_snap_counts_all.parquet").exists() else None
     injs = pd.read_parquet(NFL_CACHE_DIR / "nfl_injuries_all.parquet") if (NFL_CACHE_DIR / "nfl_injuries_all.parquet").exists() else None
+    pbp_t = pd.read_parquet(NFL_CACHE_DIR / "nfl_pbp_team_game.parquet") if (NFL_CACHE_DIR / "nfl_pbp_team_game.parquet").exists() else None
+    pbp_p = pd.read_parquet(NFL_CACHE_DIR / "nfl_pbp_player_game.parquet") if (NFL_CACHE_DIR / "nfl_pbp_player_game.parquet").exists() else None
+    dcharts = pd.read_parquet(NFL_CACHE_DIR / "nfl_depth_charts_all.parquet") if (NFL_CACHE_DIR / "nfl_depth_charts_all.parquet").exists() else None
+    xrapm_asof = pd.read_parquet(NFL_CACHE_DIR / "nfl_xrapm_by_season_asof.parquet") if (NFL_CACHE_DIR / "nfl_xrapm_by_season_asof.parquet").exists() else None
 
-    feat = build_causal_nfl_player_features(pw, games, snap_counts=snaps, injuries=injs)
-    models = fit_nfl_player_prop_models(feat, train_max_season=2024)
-    ev = evaluate_nfl_player_props_oos(models, feat, test_min_season=2025)
-    assert len(ev) == 5
-    # Every single player prop model must beat simple rolling baseline OOS on 2025-26!
-    assert (ev["delta"] < 0.0).all(), f"Expected all 5 props to beat baseline:\n{ev}"
-
-    mdf = build_nfl_match_features(games, player_week=pw)
-    mm = fit_nfl_match_model(mdf, train_max_season=2024)
+    # Match model v6 E2E check (causal xRAPM injury-replacement + W1-6 Sigmoid Bottom-Up 22-Man Roster Blend)
+    mdf = build_nfl_match_features(
+        games, player_week=pw, pbp_team_game=pbp_t,
+        injuries=injs, snap_counts=snaps, xrapm_asof=xrapm_asof, depth_charts=dcharts, min_season=2018,
+    )
+    mm = fit_nfl_match_model(mdf, train_min_season=2018, train_max_season=2024)
     mev = evaluate_nfl_match_oos(mm, mdf, test_min_season=2025)
     assert mev["n_games"] >= 200
     assert mev["wind_coef_pts"] < 0.0
+    assert mev["ml_ll_model"] < 0.64
+
+    # Fast linear 6-prop market-free E2E check (all 6 props beat rolling baseline AND proper dist beats homoscedastic Normal!)
+    feat = build_causal_nfl_player_features(
+        pw[pw["season"] >= 2021], games, snap_counts=snaps, injuries=injs,
+        config=NFLPropConfig(model_family="linear", script_source="model"),
+        pbp_player_game=pbp_p, pbp_team_game=pbp_t,
+        depth_charts=dcharts, xrapm_asof=xrapm_asof,
+    )
+    models = fit_nfl_player_prop_models(
+        feat, train_min_season=2021, train_max_season=2024,
+        config=NFLPropConfig(model_family="linear", script_source="model"),
+    )
+    assert models.market_free is True
+    ev = evaluate_nfl_player_props_oos(models, feat, test_min_season=2025)
+    assert len(ev) == len(PROP_SPECS)
+    assert (ev["delta"] < 0.0).all(), f"Expected all 6 props to beat baseline:\n{ev}"
+    # Proper Gamma / NegBin / Heteroscedastic Student-t distributions must beat homoscedastic Normal CRPS on skewed/count props!
+    skew_cnt = ev[ev["prop"].isin(["passing_tds", "rushing_yards", "receiving_yards", "receptions"])]
+    assert (skew_cnt["crps_gain"] < 0.0).all(), f"Expected proper distributions to beat homoscedastic Normal CRPS:\n{skew_cnt}"

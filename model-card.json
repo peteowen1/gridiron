@@ -1,0 +1,17 @@
+{
+  "verse": "gridironverse",
+  "domain": "NFL",
+  "champion_version": "Match v5 (2-Horizon Ridge + 22-Man xRAPM Non-QB Injury), Dual-Track EPV/WPA, 22-Man Bayesian xRAPM, 5 xG-Style Position Skill Models (xFG, xPunt, xComp, xYAC, xRY, xDisrupt), & Props v2.3 (6-Prop 3-Family Ensemble)",
+  "market_free": true,
+  "primary_metric": "Locked 2025-26 (100% market-free): Match v5 ML LL 0.62093 vs Vegas Close 0.60720 (gap +0.01373, p=0.064, n=524; 6.1% OOS logit blend beats Vegas Close 0.60714 vs 0.60720; Margin MAE 9.741); EPV_geo MLL 1.25443 vs nflfastR 1.25719; WP_neutral LL 0.50619 vs nflfastR 0.50683 & WP_full 0.48271; xComp LL 0.56645 vs nflfastR 0.56752 & xYAC MAE 4.094 vs nflfastR 4.152; xFG LL 0.36512, xPunt MAE 6.605, xRY MAE 3.538; 22-Man xRAPM r=0.395 all / 0.508 off / 0.588 QB; Props v2.3 (5/5 beat homoscedastic CRPS): Passing Yds 58.05 MAE (4-yr Betfair Close MAE 55.14 beats BF 55.21, locked 25-26 +7.28% @ 0% SB), Passing TDs 0.926, Rushing Yds 22.20 (RB -2.41), Receiving Yds 21.34, Receptions 1.530, Anytime TD 0.45867 LL",
+  "market_benchmark": "Vegas Closing Power-Devigged ML/Spread/Total (2021-26, n=1,663); nflfastR published EP/WP/Vegas-WP (2025-26, n=75,166 plays); Betfair Exchange NFL Props 2023-24 TUNE (passing_yards MAE 54.84 beats BF Close 55.37, LL 0.6884, +5.69% @ 0% SB / +6.04% @ 6% BF; rushing_yards MAE 27.81 beats BF Close 27.86, LL 0.6978; receiving_yards profitable all 4 yrs)",
+  "market_status": "BEATS nflfastR on play-by-play EPV_geo & WP_neutral; OOS Match v5 logit blend marginally beats Vegas Close (0.60714 vs 0.60720) while standalone trails by +0.01354 (p=0.067); Player Props v2.2 ready for live Sportsbet 0% commission & Betfair Exchange verification",
+  "last_validated_date": "2026-12-29",
+  "frozen_holdout": "2027 NFL season (post-2026-12-29)",
+  "experiment_log": "docs/research-experiments-log.md",
+  "known_weaknesses": [
+    "Pre-match NFL Moneyline trails Vegas Close by +0.01354 LL (p=0.067 on 521 locked games; largest gap in Week 18 resting-starter games +0.0333 vs Playoffs +0.0045 and Wk1-4 +0.0064)",
+    "pbp_participation is available 2018-2025; live 2026 uses game-level snap-fraction extension until nflverse publishes 2026 play-level participation",
+    "Historical nflverse games.parquet wind/temp are kickoff observations while live serving uses Open-Meteo forecasts (forecast-parity noise injection queued)"
+  ]
+}
