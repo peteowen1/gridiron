@@ -1926,7 +1926,7 @@ def evaluate_and_rate_coverage(
 
 
 # ---------------------------------------------------------------------------
-# 7. Head Coach (22-Player-Controlled xRAPM) & Referee Officiating EB Profiles
+# 7. Head Coach + OC + DC (22-Player-Controlled xRAPM) & Referee Officiating EB
 # ---------------------------------------------------------------------------
 
 def evaluate_and_rate_coaches_and_refs(
@@ -1934,19 +1934,19 @@ def evaluate_and_rate_coaches_and_refs(
     participation: pd.DataFrame,
     games: pd.DataFrame,
     *,
+    coordinators: pd.DataFrame | None = None,
     train_max_season: int = 2024,
     hl_days: float = 420.0,
-) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame]:
-    """Rate NFL Head Coaches (``HC_off`` & ``HC_def`` controlling for all 22 players) & Referees (``pannaverse``-style EB).
+) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Rate NFL Head Coaches (``HC_off``/``HC_def``), Offensive Coordinators (``OC``), Defensive Coordinators (``DC``)
+    jointly with all 22 players on the field, plus ``pannaverse``-style Empirical-Bayes Referee Officiating Profiles.
 
-    - **Head Coaches:** Solves Joint ``[11 off players, +off_HC, -11 def players, -def_HC]`` Sparse Ridge on
-      non-kneel/non-spike scrimmage EPA (`2018-2025` participation), verifying OOS play-EPA MSE improvement vs
-      22-player-only on locked ``season > train_max_season``.
-    - **Referees:** Computes DerSimonian-Laird EB officiating profiles strictly from prior seasons/games
-      (``total_penalties``, ``penalty_yards``, ``pass_aid_penalties`` DPI/Def-Holding/RTP, and ``away_minus_home_penalties``),
-      verifying locked OOS Penalties & Penalty Yards RMSE gains while keeping referee noise out of Match ML/Totals.
+    - **Zero double-counting:** When a team has a distinct OC (``oc != hc``), offensive plays carry ``+1.0`` for
+      ``HC_off`` AND ``+1.0`` for ``OC``; when the HC is the de-facto OC (``oc == ""`` or ``oc == hc``), only
+      ``HC_off`` is activated. Same exact rule for ``HC_def`` and ``DC``.
+    - **Chronological OOS CV** on ``<= train_max_season`` selects ``(lam_hc, lam_coord)`` strictly by OOS play-EPA MSE.
     """
-    # --- Part A: 22-Player + Head Coach (HC_off / HC_def) Joint xRAPM ---
+    # --- Part A: 22-Player + HC_off + OC + HC_def + DC Joint xRAPM ---
     scrim = pbp[
         pbp["play_type"].isin(["pass", "run"])
         & (pd.to_numeric(pbp.get("qb_kneel", 0.0), errors="coerce").fillna(0.0) < 0.5)
@@ -1958,7 +1958,21 @@ def evaluate_and_rate_coaches_and_refs(
         scrim = scrim.drop(columns=[c for c in ("home_coach", "away_coach") if c in scrim.columns]).merge(g_hc, on="game_id", how="left")
     scrim["off_hc"] = np.where(scrim["posteam"] == scrim["home_team"], scrim["home_coach"], scrim["away_coach"])
     scrim["def_hc"] = np.where(scrim["defteam"] == scrim["home_team"], scrim["home_coach"], scrim["away_coach"])
+    scrim["posteam_c"] = scrim["posteam"].astype(str).replace(TEAM_MAP)
+    scrim["defteam_c"] = scrim["defteam"].astype(str).replace(TEAM_MAP)
     scrim["epa"] = pd.to_numeric(scrim["epa"], errors="coerce").fillna(0.0)
+
+    oc_map: dict[tuple[int, str], str] = {}
+    dc_map: dict[tuple[int, str], str] = {}
+    if coordinators is not None and not coordinators.empty:
+        for r_c in coordinators.itertuples(index=False):
+            key_st = (int(r_c.season), TEAM_MAP.get(str(r_c.team), str(r_c.team)))
+            oc_v = str(getattr(r_c, "oc", "") or "").strip()
+            dc_v = str(getattr(r_c, "dc", "") or "").strip()
+            if oc_v:
+                oc_map[key_st] = oc_v
+            if dc_v:
+                dc_map[key_st] = dc_v
 
     part_sub = participation[["game_id", "play_id", "offense_players", "defense_players"]].drop_duplicates(["game_id", "play_id"])
     m_hc = scrim.merge(part_sub, on=["game_id", "play_id"], how="inner")
@@ -1972,21 +1986,38 @@ def evaluate_and_rate_coaches_and_refs(
         return i
 
     ri, ci, vd, yl, wl, sl_y = [], [], [], [], [], []
+    oc_last: dict[str, tuple[int, str]] = {}
+    dc_last: dict[str, tuple[int, str]] = {}
     cur = 0
     for r, tw in zip(m_hc.itertuples(index=False), w_hc):
         op = [p for p in str(r.offense_players).split(";") if p]
         dp = [p for p in str(r.defense_players).split(";") if p]
         if len(op) < 9 or len(dp) < 9:
             continue
+        sea_i = int(r.season)
         for p in op:
             ri.append(cur); ci.append(_gc(("po", p))); vd.append(1.0)
         for p in dp:
             ri.append(cur); ci.append(_gc(("pd", p))); vd.append(-1.0)
-        if pd.notna(r.off_hc) and str(r.off_hc).strip():
-            ri.append(cur); ci.append(_gc(("hco", str(r.off_hc).strip()))); vd.append(1.0)
-        if pd.notna(r.def_hc) and str(r.def_hc).strip():
-            ri.append(cur); ci.append(_gc(("hcd", str(r.def_hc).strip()))); vd.append(-1.0)
-        yl.append(float(r.epa)); wl.append(float(tw)); sl_y.append(int(r.season)); cur += 1
+        ohc = str(r.off_hc).strip() if pd.notna(r.off_hc) else ""
+        dhc = str(r.def_hc).strip() if pd.notna(r.def_hc) else ""
+        if ohc:
+            ri.append(cur); ci.append(_gc(("hco", ohc))); vd.append(1.0)
+        if dhc:
+            ri.append(cur); ci.append(_gc(("hcd", dhc))); vd.append(-1.0)
+        o_coord = oc_map.get((sea_i, str(r.posteam_c)), "")
+        if o_coord and o_coord.lower() != ohc.lower():
+            ri.append(cur); ci.append(_gc(("oc", o_coord))); vd.append(1.0)
+            prev = oc_last.get(o_coord)
+            if prev is None or sea_i >= prev[0]:
+                oc_last[o_coord] = (sea_i, str(r.posteam_c))
+        d_coord = dc_map.get((sea_i, str(r.defteam_c)), "")
+        if d_coord and d_coord.lower() != dhc.lower():
+            ri.append(cur); ci.append(_gc(("dc", d_coord))); vd.append(-1.0)
+            prev = dc_last.get(d_coord)
+            if prev is None or sea_i >= prev[0]:
+                dc_last[d_coord] = (sea_i, str(r.defteam_c))
+        yl.append(float(r.epa)); wl.append(float(tw)); sl_y.append(sea_i); cur += 1
 
     n_c = len(col_map)
     X_sp = sparse.csr_matrix((vd, (ri, ci)), shape=(cur, n_c), dtype=float)
@@ -1997,32 +2028,41 @@ def evaluate_and_rate_coaches_and_refs(
     for k, i in col_map.items():
         ik[i] = k
 
-    # Locked OOS verification: 22-Player + HC vs 22-Player-Only play-EPA MSE
+    # Chronological OOS CV on <= train_max_season selects (lam_hc, lam_coord), then verifies on locked > train_max_season!
     tr_m = sv <= train_max_season
     va_m = sv > train_max_season
-    mse_no_hc, mse_with_hc = np.nan, np.nan
-    best_lam_hc = 6000.0
+    mse_no_coach, mse_hc_only, mse_hc_oc_dc = np.nan, np.nan, np.nan
+    best_lam_hc, best_lam_cd = 6000.0, 6000.0
     if tr_m.sum() >= 5000 and va_m.sum() >= 1000:
-        # Select lam_hc strictly on chronological CV (val = train_max_season)
         tr_cv = sv < train_max_season
         va_cv = sv == train_max_season
         if tr_cv.sum() >= 3000 and va_cv.sum() >= 1000:
-            best_c = (1e18, 6000.0)
-            for l_hc in (4000.0, 6000.0, 9000.0, 14000.0):
-                l_v = np.array([l_hc if rl in ("hco", "hcd") else 8000.0 for rl, _ in ik] + [1.0])
-                b_c = _solve_scaled_ridge(X_f[tr_cv], yv[tr_cv], wv[tr_cv], l_v)
-                m_c = float(np.mean((yv[va_cv] - X_f[va_cv] @ b_c) ** 2))
-                if m_c < best_c[0]:
-                    best_c = (m_c, l_hc)
-            best_lam_hc = best_c[1]
-        l_no = np.array([1e12 if rl in ("hco", "hcd") else 8000.0 for rl, _ in ik] + [1.0])
-        l_yes = np.array([best_lam_hc if rl in ("hco", "hcd") else 8000.0 for rl, _ in ik] + [1.0])
+            best_c = (1e18, 6000.0, 6000.0)
+            for l_hc in (4000.0, 8000.0, 14000.0):
+                for l_cd in (4000.0, 8000.0, 14000.0):
+                    l_v = np.array([
+                        l_hc if rl in ("hco", "hcd") else (l_cd if rl in ("oc", "dc") else 8000.0)
+                        for rl, _ in ik
+                    ] + [1.0])
+                    b_c = _solve_scaled_ridge(X_f[tr_cv], yv[tr_cv], wv[tr_cv], l_v)
+                    m_c = float(np.mean((yv[va_cv] - X_f[va_cv] @ b_c) ** 2))
+                    if m_c < best_c[0]:
+                        best_c = (m_c, l_hc, l_cd)
+            best_lam_hc, best_lam_cd = best_c[1], best_c[2]
+        l_no = np.array([1e12 if rl in ("hco", "hcd", "oc", "dc") else 8000.0 for rl, _ in ik] + [1.0])
+        l_hco = np.array([best_lam_hc if rl in ("hco", "hcd") else (1e12 if rl in ("oc", "dc") else 8000.0) for rl, _ in ik] + [1.0])
+        l_all = np.array([best_lam_hc if rl in ("hco", "hcd") else (best_lam_cd if rl in ("oc", "dc") else 8000.0) for rl, _ in ik] + [1.0])
         b_no = _solve_scaled_ridge(X_f[tr_m], yv[tr_m], wv[tr_m], l_no)
-        b_yes = _solve_scaled_ridge(X_f[tr_m], yv[tr_m], wv[tr_m], l_yes)
-        mse_no_hc = round(float(np.mean((yv[va_m] - X_f[va_m] @ b_no) ** 2)), 6)
-        mse_with_hc = round(float(np.mean((yv[va_m] - X_f[va_m] @ b_yes) ** 2)), 6)
+        b_hco = _solve_scaled_ridge(X_f[tr_m], yv[tr_m], wv[tr_m], l_hco)
+        b_all = _solve_scaled_ridge(X_f[tr_m], yv[tr_m], wv[tr_m], l_all)
+        mse_no_coach = round(float(np.mean((yv[va_m] - X_f[va_m] @ b_no) ** 2)), 6)
+        mse_hc_only = round(float(np.mean((yv[va_m] - X_f[va_m] @ b_hco) ** 2)), 6)
+        mse_hc_oc_dc = round(float(np.mean((yv[va_m] - X_f[va_m] @ b_all) ** 2)), 6)
 
-    l_full = np.array([best_lam_hc if rl in ("hco", "hcd") else 8000.0 for rl, _ in ik] + [1.0])
+    l_full = np.array([
+        best_lam_hc if rl in ("hco", "hcd") else (best_lam_cd if rl in ("oc", "dc") else 8000.0)
+        for rl, _ in ik
+    ] + [1.0])
     b_full = _solve_scaled_ridge(X_f, yv, wv, l_full)[:n_c]
 
     hc_o = {nm: float(b_full[i]) * 63.0 for i, (rl, nm) in enumerate(ik) if rl == "hco"}
@@ -2041,6 +2081,28 @@ def evaluate_and_rate_coaches_and_refs(
             "hc_total_pts_per_game": round(o_v + d_v, 3),
         })
     coaches_df = pd.DataFrame(coach_rows).sort_values("hc_total_pts_per_game", ascending=False).reset_index(drop=True)
+
+    oc_rows = []
+    dc_rows = []
+    for i, (rl, nm) in enumerate(ik):
+        if rl == "oc":
+            ls, lt = oc_last.get(nm, (0, ""))
+            oc_rows.append({
+                "coach_name": nm, "role": "OC", "last_season": ls, "last_team": lt,
+                "plays_eff": round(float(n_eff[i]), 1),
+                "oc_epa_per_play": round(float(b_full[i]), 5),
+                "oc_pts_per_game": round(float(b_full[i]) * 63.0, 3),
+            })
+        elif rl == "dc":
+            ls, lt = dc_last.get(nm, (0, ""))
+            dc_rows.append({
+                "coach_name": nm, "role": "DC", "last_season": ls, "last_team": lt,
+                "plays_eff": round(float(n_eff[i]), 1),
+                "dc_epa_per_play": round(float(b_full[i]), 5),
+                "dc_pts_per_game": round(float(b_full[i]) * 63.0, 3),
+            })
+    oc_df = pd.DataFrame(oc_rows).sort_values("oc_pts_per_game", ascending=False).reset_index(drop=True) if oc_rows else pd.DataFrame(columns=["coach_name", "role", "last_season", "last_team", "plays_eff", "oc_epa_per_play", "oc_pts_per_game"])
+    dc_df = pd.DataFrame(dc_rows).sort_values("dc_pts_per_game", ascending=False).reset_index(drop=True) if dc_rows else pd.DataFrame(columns=["coach_name", "role", "last_season", "last_team", "plays_eff", "dc_epa_per_play", "dc_pts_per_game"])
 
     # --- Part B: Strictly-Causal Empirical-Bayes NFL Referee Officiating Profiles ---
     pen_df = pbp[["game_id", "season", "home_team", "away_team"]].drop_duplicates("game_id").copy()
@@ -2071,7 +2133,6 @@ def evaluate_and_rate_coaches_and_refs(
     rf_df = rf_df[(rf_df["referee"] != "") & rf_df["tot_pen"].notna()].sort_values(["gameday_dt", "game_id"]).reset_index(drop=True)
     rf_df["pen_home_adv"] = rf_df["away_pen"] - rf_df["home_pen"]
 
-    # Season-centered deviations strictly on <= train_max_season to estimate DerSimonian-Laird EB k_prior
     tr_rf = rf_df[rf_df["season"] <= train_max_season].copy()
     for col in ("tot_pen", "tot_pen_yds", "pass_pen"):
         tr_rf[f"{col}_c"] = tr_rf[col] - tr_rf.groupby("season")[col].transform("mean")
@@ -2079,7 +2140,6 @@ def evaluate_and_rate_coaches_and_refs(
     k_yds = estimate_eb_k_prior(tr_rf, "referee", "tot_pen_yds_c", min_n=15, fallback=35.0)
     k_ppen = estimate_eb_k_prior(tr_rf, "referee", "pass_pen_c", min_n=15, fallback=40.0)
 
-    # Strictly causal expanding OOS check on season > train_max_season (Penalties & Penalty Yards RMSE)
     ref_p_st: dict[str, tuple[float, float]] = {}
     ref_y_st: dict[str, tuple[float, float]] = {}
     lg_p_s, lg_p_n = 12.0 * 30.0, 30.0
@@ -2102,7 +2162,6 @@ def evaluate_and_rate_coaches_and_refs(
             n_o, s_o = ref_p_st.get(r.referee, (0.0, 0.0)); ref_p_st[r.referee] = (dec_r * n_o + 1.0, dec_r * s_o + dp)
             n_o, s_o = ref_y_st.get(r.referee, (0.0, 0.0)); ref_y_st[r.referee] = (dec_r * n_o + 1.0, dec_r * s_o + dy)
 
-    # Current full-history recency-weighted Referee Profiles
     rf_df["tw"] = _recency_weights(rf_df["gameday_dt"], hl_days=730.0)
     for col in ("tot_pen", "tot_pen_yds", "pass_pen"):
         rf_df[f"{col}_c"] = rf_df[col] - rf_df.groupby("season")[col].transform("mean")
@@ -2125,9 +2184,10 @@ def evaluate_and_rate_coaches_and_refs(
     refs_df = pd.DataFrame(ref_rows).sort_values("ref_pen_yds_delta", ascending=False).reset_index(drop=True)
 
     oos_cr = {
-        "hc_cv_lambda": best_lam_hc,
-        "hc_oos_epa_mse_with_hc": mse_with_hc,
-        "hc_oos_epa_mse_players_only": mse_no_hc,
+        "cv_lambda_hc_coord": [best_lam_hc, best_lam_cd],
+        "oos_epa_mse_players_only": mse_no_coach,
+        "oos_epa_mse_hc_only": mse_hc_only,
+        "oos_epa_mse_hc_oc_dc": mse_hc_oc_dc,
         "ref_n_oos_games": int(len(te_pen_y)),
         "ref_pen_rmse_eb": round(float(np.sqrt(np.mean((np.asarray(te_pen_y) - np.asarray(te_pen_m)) ** 2))), 4) if te_pen_y else np.nan,
         "ref_pen_rmse_base": round(float(np.sqrt(np.mean((np.asarray(te_pen_y) - np.asarray(te_pen_b)) ** 2))), 4) if te_pen_y else np.nan,
@@ -2136,4 +2196,4 @@ def evaluate_and_rate_coaches_and_refs(
         "ref_eb_k_pen": round(k_pen, 1),
         "ref_eb_k_yds": round(k_yds, 1),
     }
-    return oos_cr, coaches_df, refs_df
+    return oos_cr, coaches_df, oc_df, dc_df, refs_df

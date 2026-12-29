@@ -40,6 +40,7 @@ from .ingest import (
     DEFAULT_SEASONS,
     NFL_CACHE_DIR,
     distill_pbp_aggregates,
+    sync_nfl_coordinators,
     sync_nflverse_data,
 )
 from .match_model import (
@@ -209,6 +210,7 @@ __all__ = [
     "prepare_epv_plays",
     "prepare_wp_features",
     "student_t_over_prob",
+    "sync_nfl_coordinators",
     "sync_nflverse_data",
     "travel_context",
 ]

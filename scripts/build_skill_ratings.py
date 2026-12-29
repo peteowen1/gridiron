@@ -24,7 +24,7 @@ import pandas as pd
 os.environ.setdefault("LOKY_MAX_CPU_COUNT", "4")
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
-from gridiron_py import NFL_CACHE_DIR, load_participation_tables
+from gridiron_py import NFL_CACHE_DIR, load_participation_tables, sync_nfl_coordinators
 from gridiron_py.skill_models import (
     evaluate_and_rate_coaches_and_refs,
     evaluate_and_rate_coverage,
@@ -46,6 +46,8 @@ def build_all_skill_ratings(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str
     players = pd.read_parquet(cache_dir / "players.parquet")
     dc_path = cache_dir / "nfl_depth_charts_all.parquet"
     dcharts = pd.read_parquet(dc_path) if dc_path.exists() else None
+    coord_path = sync_nfl_coordinators(cache_dir=cache_dir)
+    coordinators = pd.read_parquet(coord_path) if coord_path.exists() else None
     part = load_participation_tables(
         cache_dir,
         extra_cols=("was_pressure", "number_of_pass_rushers", "defenders_in_box", "defense_man_zone_type", "defense_coverage_type"),
@@ -63,7 +65,9 @@ def build_all_skill_ratings(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str
     oos_cov, cb_df, saf_cov_df, lb_cov_df = evaluate_and_rate_coverage(
         pbp, part, snap_counts=snaps, player_week=pw, depth_charts=dcharts, players_bio=players
     )
-    oos_cr, coaches_df, refs_df = evaluate_and_rate_coaches_and_refs(pbp, part, games)
+    oos_cr, coaches_df, oc_df, dc_df, refs_df = evaluate_and_rate_coaches_and_refs(
+        pbp, part, games, coordinators=coordinators
+    )
 
     # Combined OL leaderboard (Gap-Weighted Run-Blocking + xPressure Pass-Protection!)
     ol_comb = ol_run_df.merge(
@@ -120,6 +124,8 @@ def build_all_skill_ratings(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str
         "saf_combined": saf_comb,
         "lb_combined": lb_comb,
         "coaches": coaches_df,
+        "oc": oc_df,
+        "dc": dc_df,
         "referees": refs_df,
     }
     saved: dict[str, str] = {}
@@ -169,7 +175,9 @@ def build_all_skill_ratings(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str
     _show("BEST OFF-BALL LINEBACKERS (3-Part: Run-Stop + Coverage + Blitz)", lb_comb, ["player_name", "def_slot", "cov_snaps_eff", "lb_runstop_pts_per_game", "lb_cov_pts_per_game", "lb_blitz_pts_per_game", "lb_total_pts_per_game"])
     _show("BEST CORNERBACKS (Zone-Weighted xCoverage + INT/PD Prior)", cb_df, ["player_name", "def_slot", "cov_snaps_eff", "ints_eff", "pds_eff", "cov_pts_per_game"])
     _show("BEST SAFETIES (FS/SS: Zone Coverage + Run-Stop)", saf_comb, ["player_name", "def_slot", "cov_snaps_eff", "ints_eff", "pds_eff", "saf_cov_pts_per_game", "saf_runstop_pts_per_game", "saf_total_pts_per_game"])
-    _show("BEST HEAD COACHES (22-Player Controlled HC_off/HC_def xRAPM)", coaches_df[coaches_df["plays_eff"] >= 400], ["coach_name", "plays_eff", "hc_off_pts_per_game", "hc_def_pts_per_game", "hc_total_pts_per_game"])
+    _show("BEST HEAD COACHES (22-Player + OC/DC Controlled xRAPM)", coaches_df[coaches_df["plays_eff"] >= 400], ["coach_name", "plays_eff", "hc_off_pts_per_game", "hc_def_pts_per_game", "hc_total_pts_per_game"])
+    _show("BEST OFFENSIVE COORDINATORS (22-Player + HC Controlled xRAPM)", oc_df[oc_df["plays_eff"] >= 350], ["coach_name", "last_team", "plays_eff", "oc_epa_per_play", "oc_pts_per_game"], n=10)
+    _show("BEST DEFENSIVE COORDINATORS (22-Player + HC Controlled xRAPM)", dc_df[dc_df["plays_eff"] >= 350], ["coach_name", "last_team", "plays_eff", "dc_epa_per_play", "dc_pts_per_game"], n=10)
     _show("FLAG-HEAVIEST REFEREES (EB Penalty Yards/Game Delta)", refs_df[refs_df["games_raw"] >= 20], ["referee", "games_raw", "avg_pen_per_game", "avg_pen_yds_per_game", "ref_pen_delta", "ref_pen_yds_delta", "ref_pass_pen_delta", "ref_home_pen_bias"])
     return summary
 

@@ -6,7 +6,7 @@ All downloaded parquets and distilled aggregates live out of git under
 from __future__ import annotations
 
 import pathlib
-from typing import Iterable
+from typing import Any, Iterable
 
 import numpy as np
 import pandas as pd
@@ -456,6 +456,147 @@ def distill_pbp_aggregates(
     tg_all.to_parquet(tg_path, index=False)
     pg_all.to_parquet(pg_path, index=False)
     return tg_path, pg_path
+
+
+_TEAM_WIKI_NAMES: dict[str, Any] = {
+    "ARI": lambda y: "Arizona Cardinals",
+    "ATL": lambda y: "Atlanta Falcons",
+    "BAL": lambda y: "Baltimore Ravens",
+    "BUF": lambda y: "Buffalo Bills",
+    "CAR": lambda y: "Carolina Panthers",
+    "CHI": lambda y: "Chicago Bears",
+    "CIN": lambda y: "Cincinnati Bengals",
+    "CLE": lambda y: "Cleveland Browns",
+    "DAL": lambda y: "Dallas Cowboys",
+    "DEN": lambda y: "Denver Broncos",
+    "DET": lambda y: "Detroit Lions",
+    "GB":  lambda y: "Green Bay Packers",
+    "HOU": lambda y: "Houston Texans",
+    "IND": lambda y: "Indianapolis Colts",
+    "JAX": lambda y: "Jacksonville Jaguars",
+    "KC":  lambda y: "Kansas City Chiefs",
+    "LA":  lambda y: "Los Angeles Rams",
+    "LAC": lambda y: "Los Angeles Chargers",
+    "LV":  lambda y: "Oakland Raiders" if y <= 2019 else "Las Vegas Raiders",
+    "MIA": lambda y: "Miami Dolphins",
+    "MIN": lambda y: "Minnesota Vikings",
+    "NE":  lambda y: "New England Patriots",
+    "NO":  lambda y: "New Orleans Saints",
+    "NYG": lambda y: "New York Giants",
+    "NYJ": lambda y: "New York Jets",
+    "PHI": lambda y: "Philadelphia Eagles",
+    "PIT": lambda y: "Pittsburgh Steelers",
+    "SEA": lambda y: "Seattle Seahawks",
+    "SF":  lambda y: "San Francisco 49ers",
+    "TB":  lambda y: "Tampa Bay Buccaneers",
+    "TEN": lambda y: "Tennessee Titans",
+    "WAS": lambda y: "Washington Redskins" if y <= 2019 else ("Washington Football Team" if y <= 2021 else "Washington Commanders"),
+}
+
+_COACH_ALIASES: dict[str, str] = {
+    "Zachary Orr": "Zach Orr",
+    "Kevin OConnell": "Kevin O'Connell",
+    "Bill OBrien": "Bill O'Brien",
+}
+
+
+def _clean_wiki_coach(raw: str) -> str:
+    import re
+
+    if not raw:
+        return ""
+    s = re.sub(r"<ref[^>]*>.*?</ref>", "", raw, flags=re.DOTALL | re.IGNORECASE)
+    s = re.sub(r"<ref[^/>]*/\s*>", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"<!--.*?-->", "", s, flags=re.DOTALL)
+    s = re.sub(r"\{\{\s*(?:ubl|unbulleted list|plainlist|hlist|flatlist)\s*\|", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\{\{[^}]*\}\}", "", s)
+    s = re.sub(r"\}\}", "", s)
+    s = re.sub(r"<br\s*/?>", " | ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\[\[[^|\]]+\|([^\]]+)\]\]", r"\1", s)
+    s = re.sub(r"\[\[([^\]]+)\]\]", r"\1", s)
+    s = re.sub(r"'{2,}", "", s)  # strip wiki bold/italic while keeping apostrophes like O'Connell
+    for tok in re.split(r"[|\n;]+", s):
+        t = re.sub(r"\([^)]*\)", "", tok).split("(")[0]
+        t = re.sub(
+            r"\b(?:interim|de facto|co-coordinator|co-offensive|co-defensive|weeks?\s*\d+.*|through\s+week.*|fired.*|resigned.*)\b",
+            "", t, flags=re.IGNORECASE,
+        )
+        t = re.sub(r"[\"•*]", "", t).strip(" ,;-–—:/")
+        if t and t.lower() not in ("none", "vacant", "n/a", "tbd", "open", ""):
+            return _COACH_ALIASES.get(t, t)
+    return ""
+
+
+def _extract_wiki_coach_field(wikitext: str, infobox_keys: tuple[str, ...], staff_pat: str) -> str:
+    import re
+
+    m_st = re.search(rf"^\*+\s*(?:''+)?{staff_pat}(?:''+)?\s*[–—:\-]\s*(.+)$", wikitext, flags=re.IGNORECASE | re.MULTILINE)
+    if m_st:
+        val = _clean_wiki_coach(m_st.group(1))
+        if val:
+            return val
+    for fn in infobox_keys:
+        m = re.search(rf"^\|\s*{fn}\s*=\s*(.*?)(?=\n\s*\||\n\s*\}}\}}|\Z)", wikitext, flags=re.IGNORECASE | re.MULTILINE | re.DOTALL)
+        if m:
+            val = _clean_wiki_coach(m.group(1))
+            if val:
+                return val
+    return ""
+
+
+def sync_nfl_coordinators(
+    seasons: Iterable[int] = DEFAULT_SEASONS,
+    cache_dir: pathlib.Path = NFL_CACHE_DIR,
+    *,
+    force: bool = False,
+) -> pathlib.Path:
+    """Fetch & cache verified NFL ``(season, team, hc, oc, dc)`` table via batched Wikipedia public API."""
+    import time
+
+    dest = cache_dir / "nfl_coordinators_all.parquet"
+    if dest.exists() and not force and dest.stat().st_size > 1024:
+        return dest
+
+    title_to_meta: dict[str, tuple[int, str]] = {}
+    all_titles: list[str] = []
+    for yr in sorted({int(s) for s in seasons}):
+        for tm, fn in _TEAM_WIKI_NAMES.items():
+            title = f"{yr} {fn(yr)} season"
+            title_to_meta[title] = (yr, tm)
+            all_titles.append(title)
+
+    rows: list[dict[str, Any]] = []
+    hdrs = {"User-Agent": "gridironverse-research/1.0 (https://github.com/peteowen1/gridironverse)"}
+    for i in range(0, len(all_titles), 20):
+        batch = all_titles[i : i + 20]
+        r = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query", "prop": "revisions", "rvprop": "content",
+                "rvslots": "main", "format": "json", "titles": "|".join(batch),
+            },
+            headers=hdrs,
+            timeout=25,
+        )
+        r.raise_for_status()
+        pages = r.json().get("query", {}).get("pages", {})
+        for pg in pages.values():
+            title = pg.get("title", "")
+            if title not in title_to_meta:
+                continue
+            yr, tm = title_to_meta[title]
+            revs = pg.get("revisions", [])
+            txt = revs[0].get("slots", {}).get("main", {}).get("*", "") if revs else ""
+            hc = _extract_wiki_coach_field(txt, ("coach", "head_coach"), r"Head coach")
+            oc = _extract_wiki_coach_field(txt, ("off_coach", "offensive_coordinator"), r"(?:Co-)?Offensive coordinator")
+            dc = _extract_wiki_coach_field(txt, ("def_coach", "defensive_coordinator"), r"(?:Co-)?Defensive coordinator")
+            rows.append({"season": yr, "team": tm, "hc": hc, "oc": oc, "dc": dc})
+        time.sleep(0.15)
+
+    df = pd.DataFrame(rows).sort_values(["season", "team"]).reset_index(drop=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(dest, index=False)
+    return dest
 
 
 if __name__ == "__main__":
