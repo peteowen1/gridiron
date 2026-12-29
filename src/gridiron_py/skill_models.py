@@ -61,6 +61,7 @@ PBP_SKILL_COLS: tuple[str, ...] = (
     "passer_player_id", "passer_player_name", "receiver_player_id", "receiver_player_name",
     "rusher_player_id", "rusher_player_name",
     "interception_player_id", "pass_defense_1_player_id", "solo_tackle_1_player_id",
+    "home_coach", "away_coach", "penalty", "penalty_yards", "penalty_team", "penalty_type", "first_down_penalty",
 )
 
 XFG_FEATS: tuple[str, ...] = (
@@ -105,7 +106,7 @@ def load_pbp_for_skill_models(pbp_paths: Sequence[pathlib.Path]) -> pd.DataFrame
         avail = set(pq.read_schema(p).names)
         cols = [c for c in PBP_SKILL_COLS if c in avail]
         df = pd.read_parquet(p, columns=cols)
-        df = df[df["play_type"].isin(["pass", "run", "field_goal", "punt"])].copy()
+        df = df[df["play_type"].isin(["pass", "run", "field_goal", "punt", "no_play"])].copy()
         parts.append(df)
     if not parts:
         return pd.DataFrame()
@@ -1922,3 +1923,217 @@ def evaluate_and_rate_coverage(
         "median_team_pass_att_per_game": round(tm_att_pg, 1),
     }
     return oos_cov, cb_df, saf_df, lb_cov_df
+
+
+# ---------------------------------------------------------------------------
+# 7. Head Coach (22-Player-Controlled xRAPM) & Referee Officiating EB Profiles
+# ---------------------------------------------------------------------------
+
+def evaluate_and_rate_coaches_and_refs(
+    pbp: pd.DataFrame,
+    participation: pd.DataFrame,
+    games: pd.DataFrame,
+    *,
+    train_max_season: int = 2024,
+    hl_days: float = 420.0,
+) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame]:
+    """Rate NFL Head Coaches (``HC_off`` & ``HC_def`` controlling for all 22 players) & Referees (``pannaverse``-style EB).
+
+    - **Head Coaches:** Solves Joint ``[11 off players, +off_HC, -11 def players, -def_HC]`` Sparse Ridge on
+      non-kneel/non-spike scrimmage EPA (`2018-2025` participation), verifying OOS play-EPA MSE improvement vs
+      22-player-only on locked ``season > train_max_season``.
+    - **Referees:** Computes DerSimonian-Laird EB officiating profiles strictly from prior seasons/games
+      (``total_penalties``, ``penalty_yards``, ``pass_aid_penalties`` DPI/Def-Holding/RTP, and ``away_minus_home_penalties``),
+      verifying locked OOS Penalties & Penalty Yards RMSE gains while keeping referee noise out of Match ML/Totals.
+    """
+    # --- Part A: 22-Player + Head Coach (HC_off / HC_def) Joint xRAPM ---
+    scrim = pbp[
+        pbp["play_type"].isin(["pass", "run"])
+        & (pd.to_numeric(pbp.get("qb_kneel", 0.0), errors="coerce").fillna(0.0) < 0.5)
+        & (pd.to_numeric(pbp.get("qb_spike", 0.0), errors="coerce").fillna(0.0) < 0.5)
+        & pbp["epa"].notna()
+    ].copy()
+    if "home_coach" not in scrim.columns or "away_coach" not in scrim.columns:
+        g_hc = games[["game_id", "home_coach", "away_coach"]].drop_duplicates("game_id")
+        scrim = scrim.drop(columns=[c for c in ("home_coach", "away_coach") if c in scrim.columns]).merge(g_hc, on="game_id", how="left")
+    scrim["off_hc"] = np.where(scrim["posteam"] == scrim["home_team"], scrim["home_coach"], scrim["away_coach"])
+    scrim["def_hc"] = np.where(scrim["defteam"] == scrim["home_team"], scrim["home_coach"], scrim["away_coach"])
+    scrim["epa"] = pd.to_numeric(scrim["epa"], errors="coerce").fillna(0.0)
+
+    part_sub = participation[["game_id", "play_id", "offense_players", "defense_players"]].drop_duplicates(["game_id", "play_id"])
+    m_hc = scrim.merge(part_sub, on=["game_id", "play_id"], how="inner")
+    w_hc = _recency_weights(m_hc["gameday_dt"], hl_days=hl_days)
+
+    col_map: dict[tuple[str, str], int] = {}
+    def _gc(k: tuple[str, str]) -> int:
+        i = col_map.get(k)
+        if i is None:
+            i = len(col_map); col_map[k] = i
+        return i
+
+    ri, ci, vd, yl, wl, sl_y = [], [], [], [], [], []
+    cur = 0
+    for r, tw in zip(m_hc.itertuples(index=False), w_hc):
+        op = [p for p in str(r.offense_players).split(";") if p]
+        dp = [p for p in str(r.defense_players).split(";") if p]
+        if len(op) < 9 or len(dp) < 9:
+            continue
+        for p in op:
+            ri.append(cur); ci.append(_gc(("po", p))); vd.append(1.0)
+        for p in dp:
+            ri.append(cur); ci.append(_gc(("pd", p))); vd.append(-1.0)
+        if pd.notna(r.off_hc) and str(r.off_hc).strip():
+            ri.append(cur); ci.append(_gc(("hco", str(r.off_hc).strip()))); vd.append(1.0)
+        if pd.notna(r.def_hc) and str(r.def_hc).strip():
+            ri.append(cur); ci.append(_gc(("hcd", str(r.def_hc).strip()))); vd.append(-1.0)
+        yl.append(float(r.epa)); wl.append(float(tw)); sl_y.append(int(r.season)); cur += 1
+
+    n_c = len(col_map)
+    X_sp = sparse.csr_matrix((vd, (ri, ci)), shape=(cur, n_c), dtype=float)
+    X_f = sparse.hstack([X_sp, sparse.csr_matrix(np.ones((cur, 1)))], format="csr")
+    yv, wv, sv = np.asarray(yl, dtype=float), np.asarray(wl, dtype=float), np.asarray(sl_y, dtype=int)
+    n_eff = np.asarray((X_sp.multiply(X_sp)).T @ wv).ravel()
+    ik = [None] * n_c
+    for k, i in col_map.items():
+        ik[i] = k
+
+    # Locked OOS verification: 22-Player + HC vs 22-Player-Only play-EPA MSE
+    tr_m = sv <= train_max_season
+    va_m = sv > train_max_season
+    mse_no_hc, mse_with_hc = np.nan, np.nan
+    best_lam_hc = 6000.0
+    if tr_m.sum() >= 5000 and va_m.sum() >= 1000:
+        # Select lam_hc strictly on chronological CV (val = train_max_season)
+        tr_cv = sv < train_max_season
+        va_cv = sv == train_max_season
+        if tr_cv.sum() >= 3000 and va_cv.sum() >= 1000:
+            best_c = (1e18, 6000.0)
+            for l_hc in (4000.0, 6000.0, 9000.0, 14000.0):
+                l_v = np.array([l_hc if rl in ("hco", "hcd") else 8000.0 for rl, _ in ik] + [1.0])
+                b_c = _solve_scaled_ridge(X_f[tr_cv], yv[tr_cv], wv[tr_cv], l_v)
+                m_c = float(np.mean((yv[va_cv] - X_f[va_cv] @ b_c) ** 2))
+                if m_c < best_c[0]:
+                    best_c = (m_c, l_hc)
+            best_lam_hc = best_c[1]
+        l_no = np.array([1e12 if rl in ("hco", "hcd") else 8000.0 for rl, _ in ik] + [1.0])
+        l_yes = np.array([best_lam_hc if rl in ("hco", "hcd") else 8000.0 for rl, _ in ik] + [1.0])
+        b_no = _solve_scaled_ridge(X_f[tr_m], yv[tr_m], wv[tr_m], l_no)
+        b_yes = _solve_scaled_ridge(X_f[tr_m], yv[tr_m], wv[tr_m], l_yes)
+        mse_no_hc = round(float(np.mean((yv[va_m] - X_f[va_m] @ b_no) ** 2)), 6)
+        mse_with_hc = round(float(np.mean((yv[va_m] - X_f[va_m] @ b_yes) ** 2)), 6)
+
+    l_full = np.array([best_lam_hc if rl in ("hco", "hcd") else 8000.0 for rl, _ in ik] + [1.0])
+    b_full = _solve_scaled_ridge(X_f, yv, wv, l_full)[:n_c]
+
+    hc_o = {nm: float(b_full[i]) * 63.0 for i, (rl, nm) in enumerate(ik) if rl == "hco"}
+    hc_d = {nm: float(b_full[i]) * 63.0 for i, (rl, nm) in enumerate(ik) if rl == "hcd"}
+    hc_n = {nm: float(n_eff[i]) for i, (rl, nm) in enumerate(ik) if rl == "hco"}
+    hc_last = scrim.groupby("off_hc")["season"].max().to_dict()
+    coach_rows = []
+    for nm in set(hc_o) | set(hc_d):
+        o_v, d_v = hc_o.get(nm, 0.0), hc_d.get(nm, 0.0)
+        coach_rows.append({
+            "coach_name": nm,
+            "last_season": int(hc_last.get(nm, 0)),
+            "plays_eff": round(hc_n.get(nm, 0.0), 1),
+            "hc_off_pts_per_game": round(o_v, 3),
+            "hc_def_pts_per_game": round(d_v, 3),
+            "hc_total_pts_per_game": round(o_v + d_v, 3),
+        })
+    coaches_df = pd.DataFrame(coach_rows).sort_values("hc_total_pts_per_game", ascending=False).reset_index(drop=True)
+
+    # --- Part B: Strictly-Causal Empirical-Bayes NFL Referee Officiating Profiles ---
+    pen_df = pbp[["game_id", "season", "home_team", "away_team"]].drop_duplicates("game_id").copy()
+    if "penalty" in pbp.columns:
+        pp = pbp[["game_id", "home_team", "away_team", "penalty", "penalty_yards", "penalty_team", "penalty_type"]].copy()
+        pp["penalty"] = pd.to_numeric(pp["penalty"], errors="coerce").fillna(0.0)
+        pp["penalty_yards"] = pd.to_numeric(pp["penalty_yards"], errors="coerce").fillna(0.0)
+        pp["is_home_pen"] = ((pp["penalty"] > 0.5) & (pp["penalty_team"] == pp["home_team"])).astype(float)
+        pp["is_away_pen"] = ((pp["penalty"] > 0.5) & (pp["penalty_team"] == pp["away_team"])).astype(float)
+        pt_s = pp["penalty_type"].fillna("").astype(str).str.lower()
+        pp["is_pass_pen"] = ((pp["penalty"] > 0.5) & pt_s.str.contains("pass interference|defensive holding|roughing the passer|illegal contact")).astype(float)
+        g_pen = pp.groupby("game_id", as_index=False).agg(
+            tot_pen=("penalty", "sum"),
+            tot_pen_yds=("penalty_yards", "sum"),
+            pass_pen=("is_pass_pen", "sum"),
+            home_pen=("is_home_pen", "sum"),
+            away_pen=("is_away_pen", "sum"),
+        )
+        pen_df = pen_df.merge(g_pen, on="game_id", how="left")
+    else:
+        for col_z in ("tot_pen", "tot_pen_yds", "pass_pen", "home_pen", "away_pen"):
+            pen_df[col_z] = np.nan
+
+    g_ref = games[["game_id", "gameday", "referee"]].drop_duplicates("game_id").copy()
+    g_ref["referee"] = g_ref["referee"].fillna("").astype(str).str.strip()
+    g_ref["gameday_dt"] = pd.to_datetime(g_ref["gameday"], errors="coerce").dt.normalize()
+    rf_df = pen_df.merge(g_ref, on="game_id", how="inner")
+    rf_df = rf_df[(rf_df["referee"] != "") & rf_df["tot_pen"].notna()].sort_values(["gameday_dt", "game_id"]).reset_index(drop=True)
+    rf_df["pen_home_adv"] = rf_df["away_pen"] - rf_df["home_pen"]
+
+    # Season-centered deviations strictly on <= train_max_season to estimate DerSimonian-Laird EB k_prior
+    tr_rf = rf_df[rf_df["season"] <= train_max_season].copy()
+    for col in ("tot_pen", "tot_pen_yds", "pass_pen"):
+        tr_rf[f"{col}_c"] = tr_rf[col] - tr_rf.groupby("season")[col].transform("mean")
+    k_pen = estimate_eb_k_prior(tr_rf, "referee", "tot_pen_c", min_n=15, fallback=40.0)
+    k_yds = estimate_eb_k_prior(tr_rf, "referee", "tot_pen_yds_c", min_n=15, fallback=35.0)
+    k_ppen = estimate_eb_k_prior(tr_rf, "referee", "pass_pen_c", min_n=15, fallback=40.0)
+
+    # Strictly causal expanding OOS check on season > train_max_season (Penalties & Penalty Yards RMSE)
+    ref_p_st: dict[str, tuple[float, float]] = {}
+    ref_y_st: dict[str, tuple[float, float]] = {}
+    lg_p_s, lg_p_n = 12.0 * 30.0, 30.0
+    lg_y_s, lg_y_n = 100.0 * 30.0, 30.0
+    te_pen_y, te_pen_b, te_pen_m, te_yds_y, te_yds_b, te_yds_m = [], [], [], [], [], []
+    dec_r = 0.5 ** (1.0 / 80.0)
+    for _, grp_d in rf_df.groupby("gameday_dt", sort=True):
+        mu_p = lg_p_s / lg_p_n
+        mu_y = lg_y_s / lg_y_n
+        for r in grp_d.itertuples(index=False):
+            if int(r.season) > train_max_season:
+                np_r, sp_r = ref_p_st.get(r.referee, (0.0, 0.0))
+                ny_r, sy_r = ref_y_st.get(r.referee, (0.0, 0.0))
+                te_pen_y.append(float(r.tot_pen)); te_pen_b.append(mu_p); te_pen_m.append(mu_p + sp_r / (np_r + k_pen))
+                te_yds_y.append(float(r.tot_pen_yds)); te_yds_b.append(mu_y); te_yds_m.append(mu_y + sy_r / (ny_r + k_yds))
+        for r in grp_d.itertuples(index=False):
+            dp, dy = float(r.tot_pen) - mu_p, float(r.tot_pen_yds) - mu_y
+            lg_p_s += float(r.tot_pen); lg_p_n += 1.0
+            lg_y_s += float(r.tot_pen_yds); lg_y_n += 1.0
+            n_o, s_o = ref_p_st.get(r.referee, (0.0, 0.0)); ref_p_st[r.referee] = (dec_r * n_o + 1.0, dec_r * s_o + dp)
+            n_o, s_o = ref_y_st.get(r.referee, (0.0, 0.0)); ref_y_st[r.referee] = (dec_r * n_o + 1.0, dec_r * s_o + dy)
+
+    # Current full-history recency-weighted Referee Profiles
+    rf_df["tw"] = _recency_weights(rf_df["gameday_dt"], hl_days=730.0)
+    for col in ("tot_pen", "tot_pen_yds", "pass_pen"):
+        rf_df[f"{col}_c"] = rf_df[col] - rf_df.groupby("season")[col].transform("mean")
+    ref_rows = []
+    for rname, grp_r in rf_df.groupby("referee"):
+        w_r = grp_r["tw"].to_numpy(float)
+        n_r = float(w_r.sum())
+        ref_rows.append({
+            "referee": str(rname),
+            "last_season": int(grp_r["season"].max()),
+            "games_raw": int(len(grp_r)),
+            "games_eff": round(n_r, 1),
+            "avg_pen_per_game": round(float(np.average(grp_r["tot_pen"], weights=w_r)), 2),
+            "avg_pen_yds_per_game": round(float(np.average(grp_r["tot_pen_yds"], weights=w_r)), 1),
+            "ref_pen_delta": round(float(np.sum(w_r * grp_r["tot_pen_c"])) / (n_r + k_pen), 3),
+            "ref_pen_yds_delta": round(float(np.sum(w_r * grp_r["tot_pen_yds_c"])) / (n_r + k_yds), 2),
+            "ref_pass_pen_delta": round(float(np.sum(w_r * grp_r["pass_pen_c"])) / (n_r + k_ppen), 3),
+            "ref_home_pen_bias": round(float(np.sum(w_r * grp_r["pen_home_adv"])) / (n_r + 60.0), 3),
+        })
+    refs_df = pd.DataFrame(ref_rows).sort_values("ref_pen_yds_delta", ascending=False).reset_index(drop=True)
+
+    oos_cr = {
+        "hc_cv_lambda": best_lam_hc,
+        "hc_oos_epa_mse_with_hc": mse_with_hc,
+        "hc_oos_epa_mse_players_only": mse_no_hc,
+        "ref_n_oos_games": int(len(te_pen_y)),
+        "ref_pen_rmse_eb": round(float(np.sqrt(np.mean((np.asarray(te_pen_y) - np.asarray(te_pen_m)) ** 2))), 4) if te_pen_y else np.nan,
+        "ref_pen_rmse_base": round(float(np.sqrt(np.mean((np.asarray(te_pen_y) - np.asarray(te_pen_b)) ** 2))), 4) if te_pen_y else np.nan,
+        "ref_yds_rmse_eb": round(float(np.sqrt(np.mean((np.asarray(te_yds_y) - np.asarray(te_yds_m)) ** 2))), 3) if te_yds_y else np.nan,
+        "ref_yds_rmse_base": round(float(np.sqrt(np.mean((np.asarray(te_yds_y) - np.asarray(te_yds_b)) ** 2))), 3) if te_yds_y else np.nan,
+        "ref_eb_k_pen": round(k_pen, 1),
+        "ref_eb_k_yds": round(k_yds, 1),
+    }
+    return oos_cr, coaches_df, refs_df

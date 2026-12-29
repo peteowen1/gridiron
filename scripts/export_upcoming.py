@@ -63,11 +63,11 @@ def export_upcoming_nfl(
     dcharts = _opt_parquet(cache_dir, "nfl_depth_charts_all.parquet")
     xrapm_asof = _opt_parquet(cache_dir, "nfl_xrapm_by_season_asof.parquet")
 
-    # 1) Build match features including upcoming unplayed games (Match v5 with causal xRAPM)
+    # 1) Build match features including upcoming unplayed games (Match v6 with W1-6 Bottom-Up Roster Blend)
     mdf_all = build_nfl_match_features(
         games, player_week=pw, pbp_team_game=pbp_t,
         injuries=injs, snap_counts=snaps, xrapm_asof=xrapm_asof,
-        min_season=2018, include_upcoming=True,
+        depth_charts=dcharts, min_season=2018, include_upcoming=True,
     )
     comp = mdf_all[mdf_all["actual_margin"].notna()].copy()
     max_season = int(comp["season"].max())

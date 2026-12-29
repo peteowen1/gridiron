@@ -404,10 +404,10 @@ def test_real_nflverse_e2e_oos() -> None:
     dcharts = pd.read_parquet(NFL_CACHE_DIR / "nfl_depth_charts_all.parquet") if (NFL_CACHE_DIR / "nfl_depth_charts_all.parquet").exists() else None
     xrapm_asof = pd.read_parquet(NFL_CACHE_DIR / "nfl_xrapm_by_season_asof.parquet") if (NFL_CACHE_DIR / "nfl_xrapm_by_season_asof.parquet").exists() else None
 
-    # Match model v5 E2E check (with strictly causal xRAPM injury-replacement value)
+    # Match model v6 E2E check (causal xRAPM injury-replacement + W1-6 Sigmoid Bottom-Up 22-Man Roster Blend)
     mdf = build_nfl_match_features(
         games, player_week=pw, pbp_team_game=pbp_t,
-        injuries=injs, snap_counts=snaps, xrapm_asof=xrapm_asof, min_season=2018,
+        injuries=injs, snap_counts=snaps, xrapm_asof=xrapm_asof, depth_charts=dcharts, min_season=2018,
     )
     mm = fit_nfl_match_model(mdf, train_min_season=2018, train_max_season=2024)
     mev = evaluate_nfl_match_oos(mm, mdf, test_min_season=2025)

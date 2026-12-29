@@ -74,11 +74,11 @@ def main() -> None:
     games = tbl["games"]
     assert games is not None and tbl["player_week"] is not None
 
-    # 1) Match Model v5: 2021-2024 Dev WF + Locked 2025-2026 Confirmation Holdout
+    # 1) Match Model v6: 2021-2024 Dev WF + Locked 2025-2026 Confirmation Holdout (with W1-6 Bottom-Up Roster Blend)
     mdf = build_nfl_match_features(
         games, player_week=tbl["player_week"], pbp_team_game=tbl["pbp_team"],
         injuries=tbl["injuries"], snap_counts=tbl["snap_counts"], xrapm_asof=tbl["xrapm_asof"],
-        min_season=2018,
+        depth_charts=tbl["depth_charts"], min_season=2018,
     )
 
     # Expanding WF across 2021-2026 (strictly train < s for every season s!)

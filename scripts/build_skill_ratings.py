@@ -26,6 +26,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 from gridiron_py import NFL_CACHE_DIR, load_participation_tables
 from gridiron_py.skill_models import (
+    evaluate_and_rate_coaches_and_refs,
     evaluate_and_rate_coverage,
     evaluate_and_rate_kickers,
     evaluate_and_rate_pass_pro_rush,
@@ -39,6 +40,7 @@ from gridiron_py.skill_models import (
 def build_all_skill_ratings(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str, Any]:
     t0 = time.perf_counter()
     pbp = load_pbp_for_skill_models(sorted(cache_dir.glob("play_by_play_20*.parquet")))
+    games = pd.read_parquet(cache_dir / "games.parquet")
     snaps = pd.read_parquet(cache_dir / "nfl_snap_counts_all.parquet")
     pw = pd.read_parquet(cache_dir / "nfl_player_week_all.parquet")
     players = pd.read_parquet(cache_dir / "players.parquet")
@@ -61,6 +63,7 @@ def build_all_skill_ratings(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str
     oos_cov, cb_df, saf_cov_df, lb_cov_df = evaluate_and_rate_coverage(
         pbp, part, snap_counts=snaps, player_week=pw, depth_charts=dcharts, players_bio=players
     )
+    oos_cr, coaches_df, refs_df = evaluate_and_rate_coaches_and_refs(pbp, part, games)
 
     # Combined OL leaderboard (Gap-Weighted Run-Blocking + xPressure Pass-Protection!)
     ol_comb = ol_run_df.merge(
@@ -116,6 +119,8 @@ def build_all_skill_ratings(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str
         "cb_coverage": cb_df,
         "saf_combined": saf_comb,
         "lb_combined": lb_comb,
+        "coaches": coaches_df,
+        "referees": refs_df,
     }
     saved: dict[str, str] = {}
     for name, df in tables.items():
@@ -134,6 +139,7 @@ def build_all_skill_ratings(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str
             "xry": oos_ry,
             "xpressure": oos_pp,
             "xcoverage": oos_cov,
+            "coaches_refs": oos_cr,
         },
         "row_counts": {k: int(len(v)) for k, v in tables.items()},
         "artifacts": saved,
@@ -163,6 +169,8 @@ def build_all_skill_ratings(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str
     _show("BEST OFF-BALL LINEBACKERS (3-Part: Run-Stop + Coverage + Blitz)", lb_comb, ["player_name", "def_slot", "cov_snaps_eff", "lb_runstop_pts_per_game", "lb_cov_pts_per_game", "lb_blitz_pts_per_game", "lb_total_pts_per_game"])
     _show("BEST CORNERBACKS (Zone-Weighted xCoverage + INT/PD Prior)", cb_df, ["player_name", "def_slot", "cov_snaps_eff", "ints_eff", "pds_eff", "cov_pts_per_game"])
     _show("BEST SAFETIES (FS/SS: Zone Coverage + Run-Stop)", saf_comb, ["player_name", "def_slot", "cov_snaps_eff", "ints_eff", "pds_eff", "saf_cov_pts_per_game", "saf_runstop_pts_per_game", "saf_total_pts_per_game"])
+    _show("BEST HEAD COACHES (22-Player Controlled HC_off/HC_def xRAPM)", coaches_df[coaches_df["plays_eff"] >= 400], ["coach_name", "plays_eff", "hc_off_pts_per_game", "hc_def_pts_per_game", "hc_total_pts_per_game"])
+    _show("FLAG-HEAVIEST REFEREES (EB Penalty Yards/Game Delta)", refs_df[refs_df["games_raw"] >= 20], ["referee", "games_raw", "avg_pen_per_game", "avg_pen_yds_per_game", "ref_pen_delta", "ref_pen_yds_delta", "ref_pass_pen_delta", "ref_home_pen_bias"])
     return summary
 
 

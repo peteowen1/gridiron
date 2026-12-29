@@ -43,6 +43,7 @@ from .ingest import (
     sync_nflverse_data,
 )
 from .match_model import (
+    BU_MARGIN_FEATS,
     MARGIN_FEATS,
     NFLMatchConfig,
     NFLMatchModel,
@@ -78,6 +79,7 @@ from .skill_models import (
     XRYModel,
     build_position_slot_maps,
     estimate_eb_k_prior,
+    evaluate_and_rate_coaches_and_refs,
     evaluate_and_rate_coverage,
     evaluate_and_rate_kickers,
     evaluate_and_rate_pass_pro_rush,
@@ -115,6 +117,7 @@ from .xrapm import (
 
 __all__ = [
     "DEFAULT_SEASONS",
+    "BU_MARGIN_FEATS",
     "DualTrackEPVModel",
     "DualTrackWPModel",
     "EPV_GEO_FEATS",
@@ -167,6 +170,7 @@ __all__ = [
     "devig_power_pair",
     "distill_pbp_aggregates",
     "estimate_eb_k_prior",
+    "evaluate_and_rate_coaches_and_refs",
     "evaluate_and_rate_coverage",
     "evaluate_epv_oos",
     "evaluate_and_rate_kickers",
