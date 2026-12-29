@@ -15,6 +15,9 @@
 - `src/gridiron_py/distributions.py` — Heteroscedastic sigma, Zero-Aware Gamma, MLE Negative Binomial, Student-t + 7-pt Gauss-Hermite quadrature, OOS temperature calibration, and Sportsbet alt-line ladders.
 - `src/gridiron_py/evaluation.py` — Power-method devigging, paired bootstrap 95% CIs, OOS logit-blend alpha test, market-residual regression X-ray, CRPS, ECE/slope, and odds-capped betting ladders.
 - `src/gridiron_py/match_model.py` — Champion v4 orientation-symmetric Match Model (Margin, Huber Total, Logistic+GH Student-t ML, Spread Cover, Over/Under, expanding match script).
-- `src/gridiron_py/player_props.py` — Champion v2 6-prop 3-family ensemble (`Linear + Tweedie LGBM + CatBoost`) with O(1) recursive EWMA state and live upcoming feature builder.
-- `scripts/run_pipeline.py`, `scripts/benchmark_oos.py`, `scripts/export_upcoming.py` — Unified CLI, multi-cut diagnostic scorecard, and Betting-Hub-ready upcoming JSON exporters.
+- `src/gridiron_py/player_props.py` — Champion v2.1 6-prop 3-family ensemble (`Linear + Tweedie LGBM + CatBoost`) with starting-QB parity, RB-split Student-t rushing + QB fallback, O(1) recursive EWMA state, and live upcoming feature builder.
+- `src/gridiron_py/epv.py` — Dual-Track NFL Expected Points (`epv_geo` 7-class agnostic rating ledger + `epv_full` tactical overlay).
+- `src/gridiron_py/wpa.py` — Dual-Track NFL Win Probability & WPA (`wp_neutral` monotone agnostic + `wp_full` market-free Match-v4-anchored).
+- `src/gridiron_py/xrapm.py` — Play-by-play air/YAC credit, rich multi-stat SPM prior, and 22-man two-platoon Bayesian `xRAPM` (`pbp_participation` 2018-2025 + `snap_counts` 2026 extension).
+- `scripts/run_pipeline.py`, `scripts/build_epv_wpa_xrapm.py`, `scripts/benchmark_oos.py`, `scripts/export_upcoming.py` — Unified CLI, EPV/WPA/xRAPM builder, multi-cut diagnostic scorecard, and Betting-Hub-ready upcoming JSON exporters.
 - `tests/test_gridiron_py.py` — Causality, market-free invariance, orientation symmetry, distribution, weather/exporter, and real E2E OOS test suite (`$env:PYTHONPATH='src'; python -m pytest -v`).

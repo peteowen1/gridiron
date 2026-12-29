@@ -42,7 +42,7 @@ from .weather import is_stadium_enclosed
 PROP_SPECS: dict[str, dict[str, Any]] = {
     "passing_yards": {"positions": ("QB",), "min_prev_games": 2, "kind": "continuous", "dist": "student_t", "floor_sd": 25.0},
     "passing_tds": {"positions": ("QB",), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.5},
-    "rushing_yards": {"positions": ("RB", "QB"), "min_prev_games": 2, "kind": "continuous", "dist": "gamma", "floor_sd": 8.0},
+    "rushing_yards": {"positions": ("RB", "QB"), "min_prev_games": 2, "kind": "continuous", "dist": "student_t", "floor_sd": 8.0},
     "receiving_yards": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "continuous", "dist": "gamma", "floor_sd": 8.0},
     "receptions": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.6},
     "anytime_td": {"positions": ("RB", "WR", "TE", "QB"), "min_prev_games": 2, "kind": "binary", "dist": "bernoulli", "floor_sd": 0.0},
@@ -65,6 +65,10 @@ SHARED_CONTEXT_COLS: tuple[str, ...] = (
     "rz_touch_share_ewma",
     "i10_touch_share_ewma",
     "gl_touch_share_ewma",
+    "rz_exp_touches",
+    "i10_exp_touches",
+    "gl_exp_touches",
+    "team_exp_tds",
     "rz_targets_ewma",
     "rz_carries_ewma",
     "rz_pass_att_ewma",
@@ -188,6 +192,7 @@ class PropHead:
     nb_r: float = 10.0
     calibrator: TemperatureCalibrator = field(default_factory=TemperatureCalibrator)
     p_zero_base: float = 0.0
+    qb_rush_fallback: bool = False
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         Xs = np.nan_to_num((X - self.feat_mu) / self.feat_sd, nan=0.0)
@@ -214,7 +219,15 @@ class PropHead:
         if self.catboost_model is not None and self.w_cb > 0.0:
             acc = acc + self.w_cb * np.maximum(0.0, self.catboost_model.predict(X))
             total_w += self.w_cb
-        return np.maximum(0.0, acc / max(1e-9, total_w))
+        out = np.maximum(0.0, acc / max(1e-9, total_w))
+        if self.qb_rush_fallback and "pos_is_qb" in self.feature_cols:
+            qb_idx = self.feature_cols.index("pos_is_qb")
+            is_qb = X[:, qb_idx] > 0.5
+            if np.any(is_qb):
+                # X[:, 0] = rushing_yards_fast, X[:, 1] = rushing_yards_slow
+                out = out.copy()
+                out[is_qb] = np.maximum(0.0, 0.35 * X[is_qb, 0] + 0.65 * X[is_qb, 1])
+        return out
 
     def predict_sigma(self, mu: np.ndarray, n_prev: np.ndarray, extra: np.ndarray | None = None) -> np.ndarray:
         if self.sigma_model is not None:
@@ -344,7 +357,10 @@ def _prop_filter(df: pd.DataFrame, prop: str) -> pd.DataFrame:
         & (df["n_prev_games"] >= spec["min_prev_games"])
     ]
     if prop in ("passing_yards", "passing_tds"):
-        return sub[sub["att_ewma_fast"] >= 10.0].copy()
+        sub_p = sub[sub["att_ewma_fast"] >= 10.0]
+        if "is_starting_qb" in sub_p.columns and (sub_p["is_starting_qb"] > 0.5).any():
+            return sub_p[sub_p["is_starting_qb"] > 0.5].copy()
+        return sub_p.copy()
     if prop == "rushing_yards":
         return sub[sub["carry_ewma_fast"] >= 4.0].copy()
     if prop in ("receiving_yards", "receptions"):
@@ -458,9 +474,9 @@ def _extract_player_feature_dict(
         car_p = 6.0 if pos == "RB" else 1.0
         car_f = st["car_f"].get(car_p, pk_f); car_s = st["car_s"].get(car_p, pk_s)
         att_p = 30.0 if pos == "QB" else 0.0
-        att_f = st["att_f"].get(att_p, pk_f); att_s = st["att_s"].get(att_p, pk_s)
-        py_f = st["py_f"].get(pp["passing_yards"], pk_f); py_s = st["py_s"].get(pp["passing_yards"], pk_s)
-        ptd_f = st["ptd_f"].get(pp["passing_tds"], pk_f); ptd_s = st["ptd_s"].get(pp["passing_tds"], pk_s)
+        att_f = st["att_f"].get(att_p, min(2.0, pk_f)); att_s = st["att_s"].get(att_p, min(4.0, pk_s))
+        py_f = st["py_f"].get(pp["passing_yards"], min(2.0, pk_f)); py_s = st["py_s"].get(pp["passing_yards"], min(4.0, pk_s))
+        ptd_f = st["ptd_f"].get(pp["passing_tds"], min(2.0, pk_f)); ptd_s = st["ptd_s"].get(pp["passing_tds"], min(4.0, pk_s))
         ry_f = st["ry_f"].get(pp["rushing_yards"], pk_f); ry_s = st["ry_s"].get(pp["rushing_yards"], pk_s)
         rcy_f = st["rcy_f"].get(pp["receiving_yards"], pk_f); rcy_s = st["rcy_s"].get(pp["receiving_yards"], pk_s)
         rec_f = st["rec_f"].get(pp["receptions"], pk_f); rec_s = st["rec_s"].get(pp["receptions"], pk_s)
@@ -540,6 +556,10 @@ def _extract_player_feature_dict(
         "rz_touch_share_ewma": rz_sh,
         "i10_touch_share_ewma": i10_sh,
         "gl_touch_share_ewma": gl_sh,
+        "rz_exp_touches": rz_sh * tm_rz_tr[tm].get(3.0, 4.0) * 2.5,
+        "i10_exp_touches": i10_sh * tm_rz_tr[tm].get(3.0, 4.0) * 1.4,
+        "gl_exp_touches": gl_sh * tm_rz_tr[tm].get(3.0, 4.0) * 0.8,
+        "team_exp_tds": script_team_pts / 7.0,
         "rz_targets_ewma": rz_tgt,
         "rz_carries_ewma": rz_car,
         "rz_pass_att_ewma": rz_pa,
@@ -574,6 +594,7 @@ def _extract_player_feature_dict(
         "self_dnp": s_dnp,
         "team_qb_epa": tqb_epa,
         "team_qb_is_backup": tqb_bk,
+        "is_starting_qb": 1.0 if (pos == "QB" and tqb and pid == tqb) else 0.0,
         "tm_proe_ewma": tm_proe[tm].get(0.0, 4.0),
         "tm_plays_ewma": tm_plays[tm].get(62.0, 4.0),
         "tm_rz_trips_ewma": tm_rz_tr[tm].get(3.0, 4.0),
@@ -910,9 +931,12 @@ def _build_causal_state_and_features(
             st["tsh_f"].update(float(r.target_share)); st["tsh_s"].update(float(r.target_share))
             st["wopr"].update(float(r.wopr)); st["ay_sh"].update(float(r.air_yards_share))
             st["car_f"].update(float(r.carries)); st["car_s"].update(float(r.carries))
-            st["att_f"].update(float(r.attempts)); st["att_s"].update(float(r.attempts))
-            st["py_f"].update(float(r.passing_yards)); st["py_s"].update(float(r.passing_yards))
-            st["ptd_f"].update(float(r.passing_tds)); st["ptd_s"].update(float(r.passing_tds))
+            # Skip non-starter backup cameos (<10 att) so 1-pass garbage-time appearances never drag down QB EWMAs
+            is_qb_start_or_vol = (str(r.position) != "QB") or (str(r.player_id) == str(r.team_qb_id)) or (float(r.attempts) >= 10.0)
+            if is_qb_start_or_vol:
+                st["att_f"].update(float(r.attempts)); st["att_s"].update(float(r.attempts))
+                st["py_f"].update(float(r.passing_yards)); st["py_s"].update(float(r.passing_yards))
+                st["ptd_f"].update(float(r.passing_tds)); st["ptd_s"].update(float(r.passing_tds))
             st["ry_f"].update(float(r.rushing_yards)); st["ry_s"].update(float(r.rushing_yards))
             st["rcy_f"].update(float(r.receiving_yards)); st["rcy_s"].update(float(r.receiving_yards))
             st["rec_f"].update(float(r.receptions)); st["rec_s"].update(float(r.receptions))
@@ -1128,6 +1152,13 @@ def fit_nfl_player_prop_models(
 
     for prop, spec in PROP_SPECS.items():
         sub = _prop_filter(tr_all, prop)
+        # Train rushing_yards strictly on RBs when sufficient data (removes QB snap=1.0 confound: -0.070 RB MAE)
+        qb_rush_fb = False
+        if prop == "rushing_yards":
+            rbs = sub[sub["position"] == "RB"]
+            if len(rbs) >= 300:
+                sub = rbs
+                qb_rush_fb = True
         X = _prop_feature_matrix(sub, prop)
         y = sub[prop].to_numpy(dtype=np.float64)
         kind = spec["kind"]
@@ -1210,6 +1241,7 @@ def fit_nfl_player_prop_models(
             coef=w, intercept=b, feat_mu=fmu, feat_sd=fsd, resid_sd=rsd,
             lgbm_model=lgb_mdl, catboost_model=cb_mdl, w_lin=w_lin, w_lgb=w_lgb, w_cb=w_cb,
             sigma_model=sigma_mdl, nb_r=nb_r, calibrator=cal, p_zero_base=min(0.25, p_zero),
+            qb_rush_fallback=qb_rush_fb,
         )
 
     return NFLPropModels(config=cfg, heads=heads, market_free=(cfg.script_source != "market"))

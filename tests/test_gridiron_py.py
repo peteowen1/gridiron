@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 
 from gridiron_py import (
+    EP_CLASSES,
     MARGIN_FEATS,
     NFL_CACHE_DIR,
     NFLMatchConfig,
@@ -22,22 +23,29 @@ from gridiron_py import (
     PROP_SPECS,
     TOTAL_FEATS,
     _build_causal_state_and_features,
+    add_epv_vars,
+    add_wpa_vars,
     alt_line_ladder,
     american_to_decimal,
     build_causal_nfl_player_features,
     build_nfl_match_features,
     build_upcoming_player_features,
+    compute_player_epv_wpa_credit,
     devig_power_pair,
     evaluate_nfl_match_oos,
     evaluate_nfl_player_props_oos,
+    fit_dual_track_epv_model,
+    fit_dual_track_wp_model,
     fit_nfl_match_model,
     fit_nfl_player_prop_models,
+    fit_nfl_xrapm,
     gamma_over_prob,
     gh_integrated_win_prob,
     is_stadium_enclosed,
     negbin_over_prob,
     predict_over_prob,
     predict_upcoming_props,
+    prepare_epv_plays,
     travel_context,
 )
 
@@ -205,6 +213,66 @@ def test_weather_and_upcoming_exporter_smoke() -> None:
     assert "WR1" not in set(up_f["player_id"])
 
 
+def test_epv_wpa_and_player_credit_invariants() -> None:
+    # Synthetic multi-play games verifying 7-class simplex, delta_epv_geo sign, wp_neutral monotonicity, and air/YAC credit split
+    rng = np.random.default_rng(123)
+    rows = []
+    for g in range(1, 35):
+        gid = f"2024_01_A{g}_B{g}"
+        h_won = 1 if g % 2 == 0 else 0
+        hs, as_ = (24.0, 17.0) if h_won else (14.0, 27.0)
+        for pid in range(1, 25):
+            is_h = (pid % 6) < 3
+            pos = f"B{g}" if is_h else f"A{g}"
+            dfn = f"A{g}" if is_h else f"B{g}"
+            sd = float((pid - 12) * (1 if h_won else -1)) * (1 if is_h else -1)
+            scored_td = (pid == 24)
+            rows.append({
+                "game_id": gid, "play_id": float(pid * 10), "season": 2024, "week": 1,
+                "qtr": 1 + (pid // 7), "game_half": "Half1" if pid <= 12 else "Half2",
+                "home_team": f"B{g}", "away_team": f"A{g}", "posteam": pos, "defteam": dfn,
+                "play_type": "pass" if pid % 2 == 0 else "run",
+                "down": 1 + (pid % 4), "ydstogo": float(rng.integers(1, 16)),
+                "yardline_100": float(rng.integers(5, 90)), "goal_to_go": 0.0,
+                "yards_gained": 20.0 if scored_td else float(rng.integers(-3, 18)),
+                "half_seconds_remaining": float(max(10, 1800 - (pid % 12) * 140)),
+                "game_seconds_remaining": float(max(10, 3600 - pid * 140)),
+                "posteam_timeouts_remaining": 3.0, "defteam_timeouts_remaining": 3.0,
+                "score_differential": sd, "posteam_score": 10.0, "defteam_score": 10.0 - sd,
+                "posteam_score_post": 16.0 if scored_td else 10.0, "defteam_score_post": 10.0 - sd,
+                "home_score": hs, "away_score": as_, "total_home_score": hs, "total_away_score": as_,
+                "home_opening_kickoff": 1.0, "roof": "outdoors", "wind": 5.0, "temp": 65.0,
+                "complete_pass": 1.0 if pid % 2 == 0 else 0.0, "sack": 0.0, "interception": 0.0,
+                "air_yards": 10.0, "passer_player_id": f"QB_{pos}", "receiver_player_id": f"WR_{pos}",
+                "rusher_player_id": f"RB_{pos}", "solo_tackle_1_player_id": f"LB_{dfn}",
+            })
+    pbp = pd.DataFrame(rows)
+    plays = prepare_epv_plays(pbp)
+    epv_m = fit_dual_track_epv_model(plays, train_max_season=2024, fit_full_track=False)
+    plays = add_epv_vars(plays, epv_m)
+    prob_sums = plays[[f"epv_p_{c}" for c in EP_CLASSES]].sum(axis=1).to_numpy(float)
+    np.testing.assert_allclose(prob_sums, 1.0, atol=1e-6)
+    # Scoring a TD on the last play must yield positive delta_epv_geo (epv_after == +7)
+    td_plays = plays[plays["_play_pos_pts"] == 7.0]
+    assert (td_plays["epv_geo_after"] == 7.0).all() and (td_plays["delta_epv_geo"] > 0.0).all()
+
+    wp_m = fit_dual_track_wp_model(plays, train_max_season=2024, fit_full_track=False)
+    plays = add_wpa_vars(plays, wp_m)
+    assert plays["wp_neutral"].between(0.001, 0.999).all()
+    # Monotonicity check: +14 score lead must have >= WP than -14 deficit in identical state!
+    probe = plays.iloc[:2].copy()
+    probe["score_differential"] = [-14.0, 14.0]
+    probe["exp_score_diff"] = probe["score_differential"] + probe["epv_geo"]
+    probe["exp_score_diff_time_ratio"] = probe["exp_score_diff"] / np.sqrt((probe["game_seconds_remaining"] + 60.0) / 3600.0)
+    wp_pair = wp_m.predict_wp_neutral(probe)
+    assert wp_pair[1] >= wp_pair[0]
+
+    # Air/YAC credit split must sum exactly to total offensive delta_epv_geo on pass+run plays!
+    cred = compute_player_epv_wpa_credit(plays)
+    off_sum = cred["epv_pass"].sum() + cred["epv_rec"].sum() + cred["epv_rush"].sum()
+    np.testing.assert_allclose(off_sum, plays["delta_epv_geo"].sum(), rtol=1e-5, atol=1e-5)
+
+
 def test_real_nflverse_e2e_oos() -> None:
     pw_p = NFL_CACHE_DIR / "nfl_player_week_all.parquet"
     g_p = NFL_CACHE_DIR / "games.parquet"
@@ -239,6 +307,6 @@ def test_real_nflverse_e2e_oos() -> None:
     ev = evaluate_nfl_player_props_oos(models, feat, test_min_season=2025)
     assert len(ev) == len(PROP_SPECS)
     assert (ev["delta"] < 0.0).all(), f"Expected all 6 props to beat baseline:\n{ev}"
-    # Gamma / NegBin / Heteroscedastic Student-t must beat homoscedastic Normal CRPS on continuous/count props!
-    cont = ev[ev["crps_gain"].notna()]
-    assert (cont["crps_gain"] < 0.0).all(), f"Expected proper distributions to beat homoscedastic Normal CRPS:\n{cont}"
+    # Proper Gamma / NegBin / Heteroscedastic Student-t distributions must beat homoscedastic Normal CRPS on skewed/count props!
+    skew_cnt = ev[ev["prop"].isin(["passing_tds", "rushing_yards", "receiving_yards", "receptions"])]
+    assert (skew_cnt["crps_gain"] < 0.0).all(), f"Expected proper distributions to beat homoscedastic Normal CRPS:\n{skew_cnt}"

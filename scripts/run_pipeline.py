@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from gridiron_py import distill_pbp_aggregates, sync_nflverse_data
 import benchmark_oos
+import build_epv_wpa_xrapm
 import export_upcoming
 
 
@@ -28,26 +29,31 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Run gridironverse end-to-end NFL modeling pipeline.")
     ap.add_argument("--sync", action="store_true", help="Download latest nflverse-data parquets and distill PBP.")
     ap.add_argument("--force-sync", action="store_true", help="Force re-download of cached parquets.")
+    ap.add_argument("--xrapm", action="store_true", help="Build Dual-Track EPV/WPA, player credit, and 22-man xRAPM.")
     ap.add_argument("--benchmark", action="store_true", help="Run full OOS confirmation scorecard.")
     ap.add_argument("--export", action="store_true", help="Export upcoming NFL match & player props JSONs.")
     ap.add_argument("--live-weather", action="store_true", help="Fetch live Open-Meteo kickoff weather forecasts.")
     args = ap.parse_args()
 
-    if not (args.sync or args.benchmark or args.export):
+    if not (args.sync or args.xrapm or args.benchmark or args.export):
         args.export = True
 
     if args.sync:
-        print("[1/3] Syncing nflverse-data parquets & distilling PBP...")
+        print("[1/4] Syncing nflverse-data parquets & distilling PBP...")
         sync_nflverse_data(force=args.force_sync)
         tg_p, pg_p = distill_pbp_aggregates()
         print(f"      Distilled -> {tg_p.name}, {pg_p.name}")
 
+    if args.xrapm:
+        print("[2/4] Building Dual-Track EPV/WPA, player credit, and 22-man xRAPM...")
+        build_epv_wpa_xrapm.main()
+
     if args.benchmark:
-        print("[2/3] Running locked 2025-2026 OOS & multi-cut diagnostic scorecard...")
+        print("[3/4] Running locked 2025-2026 OOS & multi-cut diagnostic scorecard...")
         benchmark_oos.main()
 
     if args.export:
-        print("[3/3] Exporting upcoming NFL match & player-prop projections...")
+        print("[4/4] Exporting upcoming NFL match & player-prop projections...")
         res = export_upcoming.export_upcoming_nfl(live_weather=args.live_weather)
         for k, v in res.items():
             print(f"      {k:22s}: {v}")

@@ -264,7 +264,7 @@ def alt_line_ladder(
     for ln in grid:
         if prop in ("receptions", "passing_tds"):
             p = float(negbin_over_prob(mu, nb_r, ln))
-        elif prop in ("rushing_yards", "receiving_yards"):
+        elif prop == "receiving_yards":
             p = float(gamma_over_prob(mu, sigma, ln, p_zero=p_zero))
         else:
             p = float(student_t_over_prob(mu, sigma, ln, df=10.0))

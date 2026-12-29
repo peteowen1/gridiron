@@ -164,6 +164,19 @@ def sync_nflverse_data(
         if pbp_paths:
             out["pbp_count"] = pbp_paths[-1]
 
+        part_paths: list[pathlib.Path] = []
+        for yr in seasons_list:
+            p = _download_parquet(
+                f"{NFLVERSE_BASE}/pbp_participation/pbp_participation_{yr}.parquet",
+                cache_dir / f"pbp_participation_{yr}.parquet",
+                force=force,
+                timeout=90,
+            )
+            if p is not None:
+                part_paths.append(p)
+        if part_paths:
+            out["pbp_participation_latest"] = part_paths[-1]
+
     return out
 
 
