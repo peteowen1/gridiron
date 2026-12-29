@@ -25,6 +25,7 @@ from gridiron_py import (
     NFLXRAPMConfig,
     add_epv_vars,
     add_wpa_vars,
+    build_causal_seasonal_xrapm_snapshots,
     build_expanding_match_script,
     build_nfl_match_features,
     compute_player_epv_wpa_credit,
@@ -77,6 +78,19 @@ def build_epv_wpa_xrapm_artifacts(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> di
     xrapm_path = cache_dir / "nfl_xrapm_ratings.parquet"
     xrapm_df.to_parquet(xrapm_path, index=False)
 
+    # 4b) Strictly Causal Per-Season xRAPM Snapshots (target_season s fits strictly on <= s - 1)
+    asof_df = build_causal_seasonal_xrapm_snapshots(
+        plays[plays["season"] < int(plays["season"].max())],
+        part,
+        games=games,
+        snap_counts=snaps,
+        player_week=pw,
+        players_bio=players,
+    )
+    asof_path = cache_dir / "nfl_xrapm_by_season_asof.parquet"
+    if not asof_df.empty:
+        asof_df.to_parquet(asof_path, index=False)
+
     # 5) Strict Temporal Split Stability (2018-2023 -> Future 2024-2025 Pure RAPM)
     xr_past = fit_nfl_xrapm(
         plays, part, games=games, snap_counts=snaps, player_week=pw,
@@ -112,6 +126,7 @@ def build_epv_wpa_xrapm_artifacts(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> di
         "artifacts": {
             "credit_parquet": str(credit_path),
             "xrapm_parquet": str(xrapm_path),
+            "xrapm_asof_parquet": str(asof_path),
         },
     }
     out_json = cache_dir / "gridiron_epv_wpa_xrapm_oos.json"

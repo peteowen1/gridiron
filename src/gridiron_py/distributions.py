@@ -120,6 +120,52 @@ def student_t_over_prob(
     return np.clip(prob, 0.005, 0.995)
 
 
+def normal_gamma_over_prob(
+    mu: float | np.ndarray,
+    sigma: float | np.ndarray,
+    line: float,
+    *,
+    w_norm: float = 0.50,
+    p_zero: float | np.ndarray = 0.0,
+) -> np.ndarray:
+    """Return P(X > line) for a 50/50 Normal + Gamma mixture (calibrated median + right-skewed yards tail)."""
+    m = np.asarray(mu, dtype=np.float64)
+    s = np.maximum(0.5, np.asarray(sigma, dtype=np.float64))
+    p_norm = np.clip(1.0 - norm.cdf((float(line) - m) / s), 0.005, 0.995)
+    p_gam = gamma_over_prob(m, s, line, p_zero=p_zero)
+    return np.clip(w_norm * p_norm + (1.0 - w_norm) * p_gam, 0.005, 0.995)
+
+
+def normal_gamma_crps(
+    y: np.ndarray,
+    mu: np.ndarray,
+    sigma: np.ndarray,
+    *,
+    w_norm: float = 0.50,
+    p_zero: np.ndarray | float = 0.0,
+    n_grid: int = 41,
+) -> np.ndarray:
+    """Deterministic quantile-grid CRPS for the Normal + Gamma mixture distribution."""
+    yv = np.maximum(0.0, np.asarray(y, dtype=np.float64))
+    m = np.maximum(0.5, np.asarray(mu, dtype=np.float64))
+    s = np.maximum(1.0, np.asarray(sigma, dtype=np.float64))
+    # Evaluate exact mixture CDF on a dense line grid covering [0, max(y, mu + 5*sigma)]
+    hi = np.maximum(yv, m + 5.0 * s)
+    u = (np.arange(n_grid) + 0.5) / n_grid  # (G,)
+    x_grid = hi[:, None] * u[None, :]  # (N, G)
+    dx = hi / n_grid
+
+    cdf_n = norm.cdf((x_grid - m[:, None]) / s[:, None])
+    pz = np.clip(np.broadcast_to(np.asarray(p_zero, dtype=np.float64), m.shape), 0.0, 0.95)
+    m_pos = m / np.maximum(0.05, 1.0 - pz)
+    k = np.clip((m_pos / s) ** 2, 0.35, 100.0)
+    theta = m_pos / k
+    cdf_g = pz[:, None] + (1.0 - pz[:, None]) * gamma_dist.cdf(x_grid, a=k[:, None], scale=theta[:, None])
+    cdf_mix = w_norm * cdf_n + (1.0 - w_norm) * cdf_g
+    ind = (x_grid >= yv[:, None]).astype(np.float64)
+    return np.sum(((cdf_mix - ind) ** 2) * dx[:, None], axis=1)
+
+
 def gh_integrated_win_prob(
     margin_mu: np.ndarray,
     sigma_aleatoric: np.ndarray,
@@ -266,6 +312,8 @@ def alt_line_ladder(
             p = float(negbin_over_prob(mu, nb_r, ln))
         elif prop == "receiving_yards":
             p = float(gamma_over_prob(mu, sigma, ln, p_zero=p_zero))
+        elif prop == "rushing_yards":
+            p = float(normal_gamma_over_prob(mu, sigma, ln, w_norm=0.50, p_zero=0.0))
         else:
             p = float(student_t_over_prob(mu, sigma, ln, df=10.0))
         out[f"{ln:.1f}+"] = round(p, 4)

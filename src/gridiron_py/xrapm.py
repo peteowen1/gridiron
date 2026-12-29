@@ -502,3 +502,58 @@ def fit_nfl_xrapm(
             "xrapm_pts_per_game": round(float(beta_xrapm[i]) * ppg_mult, 3),
         })
     return pd.DataFrame(rows).sort_values("xrapm_pts_per_game", ascending=False).reset_index(drop=True)
+
+
+def build_causal_seasonal_xrapm_snapshots(
+    plays_raw: pd.DataFrame,
+    participation: pd.DataFrame,
+    *,
+    games: pd.DataFrame | None = None,
+    snap_counts: pd.DataFrame | None = None,
+    player_week: pd.DataFrame | None = None,
+    players_bio: pd.DataFrame | None = None,
+    target_seasons: Sequence[int] | None = None,
+    config: NFLXRAPMConfig | None = None,
+) -> pd.DataFrame:
+    """Build strictly causal per-season ``xRAPM`` snapshots: ``target_season == s`` fits ONLY on ``<= s - 1``.
+
+    Both the Track A field-geometry EPV model and the 22-man two-platoon xRAPM solver are fit
+    strictly on seasons ``<= target_season - 1`` so downstream match and player-prop models have
+    zero future information leakage.
+    """
+    from .epv import add_epv_vars, fit_dual_track_epv_model
+
+    cfg = config or NFLXRAPMConfig(pass_run_splits=True)
+    if target_seasons is None:
+        min_s = int(plays_raw["season"].min())
+        max_s = int(plays_raw["season"].max())
+        target_seasons = range(min_s + 1, max_s + 2)
+
+    snaps: list[pd.DataFrame] = []
+    for target_s in target_seasons:
+        max_s = int(target_s) - 1
+        pl_sub = plays_raw[plays_raw["season"] <= max_s].copy()
+        if pl_sub.empty:
+            continue
+        epv_mdl = fit_dual_track_epv_model(pl_sub, train_max_season=max_s, fit_full_track=False)
+        pl_sub = add_epv_vars(pl_sub, epv_mdl)
+        sc_sub = snap_counts[snap_counts["season"] <= max_s] if snap_counts is not None else None
+        pw_sub = player_week[player_week["season"] <= max_s] if player_week is not None else None
+        credit = compute_player_epv_wpa_credit(pl_sub, snap_counts=sc_sub)
+        xr = fit_nfl_xrapm(
+            pl_sub,
+            participation,
+            games=games,
+            snap_counts=sc_sub,
+            player_week=pw_sub,
+            players_bio=players_bio,
+            player_credit=credit,
+            max_season=max_s,
+            config=cfg,
+        )
+        if not xr.empty:
+            xr["target_season"] = int(target_s)
+            snaps.append(xr)
+    if not snaps:
+        return pd.DataFrame()
+    return pd.concat(snaps, ignore_index=True)

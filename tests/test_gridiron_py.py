@@ -29,6 +29,7 @@ from gridiron_py import (
     american_to_decimal,
     build_causal_nfl_player_features,
     build_nfl_match_features,
+    build_unified_rb_depth_lookup,
     build_upcoming_player_features,
     compute_player_epv_wpa_credit,
     devig_power_pair,
@@ -43,6 +44,8 @@ from gridiron_py import (
     gh_integrated_win_prob,
     is_stadium_enclosed,
     negbin_over_prob,
+    normal_gamma_crps,
+    normal_gamma_over_prob,
     predict_over_prob,
     predict_upcoming_props,
     prepare_epv_plays,
@@ -172,6 +175,8 @@ def test_match_model_exact_orientation_symmetry() -> None:
 def test_distributions_and_power_devigging() -> None:
     assert predict_over_prob(70.0, 25.0, 55.5) > predict_over_prob(70.0, 25.0, 70.5) > predict_over_prob(70.0, 25.0, 85.5)
     assert float(gamma_over_prob(55.0, 28.0, 24.5)) > float(gamma_over_prob(55.0, 28.0, 49.5)) > float(gamma_over_prob(55.0, 28.0, 74.5))
+    assert float(normal_gamma_over_prob(60.0, 30.0, 39.5)) > float(normal_gamma_over_prob(60.0, 30.0, 59.5)) > float(normal_gamma_over_prob(60.0, 30.0, 79.5))
+    assert float(normal_gamma_crps(np.array([62.0]), np.array([60.0]), np.array([28.0]))[0]) > 0.0
     assert float(negbin_over_prob(4.5, 8.0, 2.5)) > float(negbin_over_prob(4.5, 8.0, 4.5)) > float(negbin_over_prob(4.5, 8.0, 6.5))
 
     lad = alt_line_ladder("receiving_yards", 62.0, 30.0)
@@ -273,6 +278,27 @@ def test_epv_wpa_and_player_credit_invariants() -> None:
     np.testing.assert_allclose(off_sum, plays["delta_epv_geo"].sum(), rtol=1e-5, atol=1e-5)
 
 
+def test_unified_rb_depth_chart_schema_and_causality() -> None:
+    games = pd.DataFrame([
+        {"game_id": "2024_05_SF_ARI", "season": 2024, "week": 5, "gameday": "2024-10-06", "home_team": "SF", "away_team": "ARI"},
+        {"game_id": "2025_01_SF_SEA", "season": 2025, "week": 1, "gameday": "2025-09-07", "home_team": "SEA", "away_team": "SF"},
+    ])
+    dc = pd.DataFrame([
+        # 2018-2024 schema (must ignore KR rank=1 and keep RB rank=1/2!)
+        {"season": 2024.0, "week": 5.0, "club_code": "SF", "depth_position": "KR", "depth_team": "1", "gsis_id": "RB_RET", "dt": None, "team": None, "pos_abb": None, "pos_rank": np.nan},
+        {"season": 2024.0, "week": 5.0, "club_code": "SF", "depth_position": "RB", "depth_team": "1", "gsis_id": "RB_1", "dt": None, "team": None, "pos_abb": None, "pos_rank": np.nan},
+        {"season": 2024.0, "week": 5.0, "club_code": "SF", "depth_position": "RB", "depth_team": "2", "gsis_id": "RB_2", "dt": None, "team": None, "pos_abb": None, "pos_rank": np.nan},
+        # 2025-2026 schema: snapshot BEFORE gameday must be used; snapshot ON/AFTER gameday must be ignored!
+        {"season": np.nan, "week": np.nan, "club_code": None, "depth_position": None, "depth_team": None, "gsis_id": "RB_1", "dt": "2025-09-05T12:00:00Z", "team": "SF", "pos_abb": "RB", "pos_rank": 1.0},
+        {"season": np.nan, "week": np.nan, "club_code": None, "depth_position": None, "depth_team": None, "gsis_id": "RB_2", "dt": "2025-09-05T12:00:00Z", "team": "SF", "pos_abb": "RB", "pos_rank": 2.0},
+        {"season": np.nan, "week": np.nan, "club_code": None, "depth_position": None, "depth_team": None, "gsis_id": "RB_LEAK", "dt": "2025-09-08T12:00:00Z", "team": "SF", "pos_abb": "RB", "pos_rank": 1.0},
+    ])
+    lk = build_unified_rb_depth_lookup(dc, games)
+    assert lk[("2024_05_SF_ARI", "SF")] == {"RB_1": 1, "RB_2": 2}
+    assert lk[("2025_01_SF_SEA", "SF")] == {"RB_1": 1, "RB_2": 2}
+    assert "RB_LEAK" not in lk[("2025_01_SF_SEA", "SF")]
+
+
 def test_real_nflverse_e2e_oos() -> None:
     pw_p = NFL_CACHE_DIR / "nfl_player_week_all.parquet"
     g_p = NFL_CACHE_DIR / "games.parquet"
@@ -284,9 +310,14 @@ def test_real_nflverse_e2e_oos() -> None:
     injs = pd.read_parquet(NFL_CACHE_DIR / "nfl_injuries_all.parquet") if (NFL_CACHE_DIR / "nfl_injuries_all.parquet").exists() else None
     pbp_t = pd.read_parquet(NFL_CACHE_DIR / "nfl_pbp_team_game.parquet") if (NFL_CACHE_DIR / "nfl_pbp_team_game.parquet").exists() else None
     pbp_p = pd.read_parquet(NFL_CACHE_DIR / "nfl_pbp_player_game.parquet") if (NFL_CACHE_DIR / "nfl_pbp_player_game.parquet").exists() else None
+    dcharts = pd.read_parquet(NFL_CACHE_DIR / "nfl_depth_charts_all.parquet") if (NFL_CACHE_DIR / "nfl_depth_charts_all.parquet").exists() else None
+    xrapm_asof = pd.read_parquet(NFL_CACHE_DIR / "nfl_xrapm_by_season_asof.parquet") if (NFL_CACHE_DIR / "nfl_xrapm_by_season_asof.parquet").exists() else None
 
-    # Match model v4 E2E check
-    mdf = build_nfl_match_features(games, player_week=pw, pbp_team_game=pbp_t, min_season=2018)
+    # Match model v5 E2E check (with strictly causal xRAPM injury-replacement value)
+    mdf = build_nfl_match_features(
+        games, player_week=pw, pbp_team_game=pbp_t,
+        injuries=injs, snap_counts=snaps, xrapm_asof=xrapm_asof, min_season=2018,
+    )
     mm = fit_nfl_match_model(mdf, train_min_season=2018, train_max_season=2024)
     mev = evaluate_nfl_match_oos(mm, mdf, test_min_season=2025)
     assert mev["n_games"] >= 200
@@ -298,6 +329,7 @@ def test_real_nflverse_e2e_oos() -> None:
         pw[pw["season"] >= 2021], games, snap_counts=snaps, injuries=injs,
         config=NFLPropConfig(model_family="linear", script_source="model"),
         pbp_player_game=pbp_p, pbp_team_game=pbp_t,
+        depth_charts=dcharts, xrapm_asof=xrapm_asof,
     )
     models = fit_nfl_player_prop_models(
         feat, train_min_season=2021, train_max_season=2024,

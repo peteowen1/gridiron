@@ -63,6 +63,8 @@ def load_local_nfl_tables(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str, 
         "ngs_passing": _opt("ngs_passing.parquet"),
         "ngs_rushing": _opt("ngs_rushing.parquet"),
         "ngs_receiving": _opt("ngs_receiving.parquet"),
+        "depth_charts": _opt("nfl_depth_charts_all.parquet"),
+        "xrapm_asof": _opt("nfl_xrapm_by_season_asof.parquet"),
     }
 
 
@@ -72,9 +74,11 @@ def main() -> None:
     games = tbl["games"]
     assert games is not None and tbl["player_week"] is not None
 
-    # 1) Match Model v4: 2021-2024 Dev WF + Locked 2025-2026 Confirmation Holdout
+    # 1) Match Model v5: 2021-2024 Dev WF + Locked 2025-2026 Confirmation Holdout
     mdf = build_nfl_match_features(
-        games, player_week=tbl["player_week"], pbp_team_game=tbl["pbp_team"], min_season=2018
+        games, player_week=tbl["player_week"], pbp_team_game=tbl["pbp_team"],
+        injuries=tbl["injuries"], snap_counts=tbl["snap_counts"], xrapm_asof=tbl["xrapm_asof"],
+        min_season=2018,
     )
 
     # Expanding WF across 2021-2026 (strictly train < s for every season s!)
@@ -100,7 +104,7 @@ def main() -> None:
     mev_locked = evaluate_nfl_match_oos(mm_locked, mdf, test_min_season=2025)
 
     print("=" * 78)
-    print("LOCKED 2025-2026 NFL MATCH MODEL v4 vs VEGAS CLOSE (Train <= 2024, market_free=True)")
+    print("LOCKED 2025-2026 NFL MATCH MODEL v5 vs VEGAS CLOSE (Train <= 2024, market_free=True)")
     print("=" * 78)
     for k, v in mev_locked.items():
         print(f"  {k:24s}: {v}")
@@ -170,7 +174,7 @@ def main() -> None:
 
     # 2) Player Props v2 (6 props, 100% market-free 3-Family Ensemble + Proper Distributions!)
     print("\n" + "=" * 78)
-    print("LOCKED 2025-2026 NFL PLAYER PROPS v2 (6 PROPS, 3-FAMILY ENSEMBLE, market_free=True)")
+    print("LOCKED 2025-2026 NFL PLAYER PROPS v2.2 (6 PROPS, 3-FAMILY ENSEMBLE, market_free=True)")
     print("=" * 78)
     rr = build_causal_ridge_team_ratings(games, pbp_team_game=tbl["pbp_team"], min_season=2018)
     mscript = build_expanding_match_script(mdf)
@@ -180,6 +184,7 @@ def main() -> None:
         pbp_player_game=tbl["pbp_player"], pbp_team_game=tbl["pbp_team"],
         ridge_ratings=rr, match_script_df=mscript, players_bio=tbl["players"],
         ngs_passing=tbl["ngs_passing"], ngs_rushing=tbl["ngs_rushing"], ngs_receiving=tbl["ngs_receiving"],
+        depth_charts=tbl["depth_charts"], xrapm_asof=tbl["xrapm_asof"],
     )
     prop_models = fit_nfl_player_prop_models(
         feat_mf, train_min_season=2019, train_max_season=2024,

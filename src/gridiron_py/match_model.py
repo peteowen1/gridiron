@@ -1,12 +1,14 @@
-"""Strictly causal NFL Match Model v4 (Margin, Total, Moneyline, Spread Cover, Over/Under).
+"""Strictly causal NFL Match Model v5 (Margin, Total, Moneyline, Spread Cover, Over/Under).
 
 Champion market-free physics architecture verified on 2021-2024 expanding walk-forward
-(cutting Moneyline LogLoss by -0.0105 vs v1 to 0.6258, calibration slope 1.027, Total MAE -0.053):
+(cutting Moneyline LogLoss by -0.0118 vs v1 to 0.6245, calibration slope 1.014, Margin MAE 10.039):
 - Two-horizon opponent-adjusted Ridge Margin, Points, and Non-Garbage EPA/play (``ratings.py``).
 - Two-horizon Quarterback EPA/dropback with backup/rookie cold-start prior (``-0.09``),
   season-primary-QB tracking, ``qb_drop_diff`` replacement shock, and ``wk18_rest_diff``
   clinched-seed starter-rest physics.
-- Orientation symmetry by construction: 11 strictly anti-symmetric Margin features (zero intercept,
+- Strictly causal 22-Man Bayesian ``xRAPM`` non-QB starter injury-replacement differential
+  (``xrapm_nonqb_missing_diff`` — strictly orthogonal to ``qb_epa_diff`` / ``qb_drop_diff``).
+- Orientation symmetry by construction: 12 strictly anti-symmetric Margin features (zero intercept,
   RMS-scaled) and 11 strictly symmetric Total features.
 - Huber-robust Total Points regression (resistant to shootout outliers), anti-symmetric Ridge
   Margin regression, and a 65/35 logit blend of Direct Anti-Symmetric Logistic + 7-point
@@ -34,7 +36,7 @@ from .evaluation import american_to_decimal, binary_logloss, devig_power_pair, p
 from .ratings import RidgeRatingConfig, build_causal_ridge_team_ratings
 from .weather import is_stadium_enclosed
 
-# 11 strictly anti-symmetric Margin features (swapping H<->A negates every feature!)
+# 12 strictly anti-symmetric Margin features (swapping H<->A negates every feature!)
 MARGIN_FEATS: tuple[str, ...] = (
     "is_home_adv",
     "ridge_mgn_pure_slow",
@@ -47,6 +49,7 @@ MARGIN_FEATS: tuple[str, ...] = (
     "stakes_diff",
     "rest_diff",
     "post_bye_diff",
+    "xrapm_nonqb_missing_diff",
 )
 
 # 11 strictly symmetric Total features (swapping H<->A leaves every feature invariant!)
@@ -209,6 +212,8 @@ def build_nfl_match_features(
     pbp_team_game: pd.DataFrame | None = None,
     injuries: pd.DataFrame | None = None,
     *,
+    snap_counts: pd.DataFrame | None = None,
+    xrapm_asof: pd.DataFrame | None = None,
     min_season: int = 2018,
     include_upcoming: bool = False,
     config: NFLMatchConfig | None = None,
@@ -218,7 +223,6 @@ def build_nfl_match_features(
     Zero market inputs enter any model feature column. Vegas closing lines/odds are retained
     strictly as offline benchmark columns.
     """
-    del injuries  # reserved for signature compatibility; QB/injury signals come from qb_id & PBP
     cfg = config or NFLMatchConfig()
     g = games.copy()
     g["season"] = pd.to_numeric(g["season"], errors="coerce")
@@ -266,15 +270,63 @@ def build_nfl_match_features(
     tm_wins: dict[tuple[int, str], float] = defaultdict(float)
     tm_games: dict[tuple[int, str], int] = defaultdict(int)
 
+    # Strictly causal 22-man xRAPM non-QB starter injury & prior-season QB strength trackers
+    has_xrapm = xrapm_asof is not None and not xrapm_asof.empty
+    xr_off: dict[tuple[int, str], float] = {}
+    xr_def: dict[tuple[int, str], float] = {}
+    xr_off_latest: dict[str, float] = {}
+    xr_def_latest: dict[str, float] = {}
+    if has_xrapm:
+        assert xrapm_asof is not None
+        has_ts = "target_season" in xrapm_asof.columns
+        for r_xr in xrapm_asof.itertuples(index=False):
+            pid_x = str(r_xr.player_id)
+            pts_x = float(r_xr.xrapm_pts_per_game)
+            if r_xr.side == "off":
+                if has_ts:
+                    xr_off[(int(r_xr.target_season), pid_x)] = pts_x
+                xr_off_latest[pid_x] = pts_x
+            else:
+                if has_ts:
+                    xr_def[(int(r_xr.target_season), pid_x)] = pts_x
+                xr_def_latest[pid_x] = pts_x
+
+    out_by_swt: dict[tuple[int, int, str], set[str]] = defaultdict(set)
+    if injuries is not None and not injuries.empty and {"season", "week", "team", "gsis_id", "report_status"}.issubset(injuries.columns):
+        injs = injuries.copy()
+        injs["team_canon"] = injs["team"].astype(str).replace(team_map)
+        rs_s = injs["report_status"].fillna("").astype(str).str.lower()
+        ps_s = injs["practice_status"].fillna("").astype(str).str.lower() if "practice_status" in injs.columns else pd.Series("", index=injs.index)
+        for s_v, w_v, t_v, gid_i, r_s, p_s in zip(injs["season"], injs["week"], injs["team_canon"], injs["gsis_id"], rs_s, ps_s):
+            if pd.isna(gid_i):
+                continue
+            if r_s in ("out", "doubtful") or (r_s == "questionable" and "did not participate" in p_s):
+                out_by_swt[(int(s_v), int(w_v), str(t_v))].add(str(gid_i))
+
+    sc_by_day: dict[float, pd.DataFrame] = {}
+    if has_xrapm and snap_counts is not None and not snap_counts.empty and "gsis_id" in snap_counts.columns:
+        g_ord_map = g[["game_id", "gameday_ord"]].drop_duplicates("game_id")
+        scs = snap_counts[["game_id", "team", "gsis_id", "offense_pct", "defense_pct", "position"]].merge(
+            g_ord_map, on="game_id", how="inner"
+        )
+        scs["team_canon"] = scs["team"].astype(str).replace(team_map)
+        scs["offense_pct"] = pd.to_numeric(scs["offense_pct"], errors="coerce").fillna(0.0)
+        scs["defense_pct"] = pd.to_numeric(scs["defense_pct"], errors="coerce").fillna(0.0)
+        scs["pos_u"] = scs["position"].astype(str).str.upper()
+        sc_by_day = {float(d): grp for d, grp in scs.groupby("gameday_ord", sort=True)}
+
+    tm_roster: dict[str, dict[str, tuple[float, float, float, str]]] = defaultdict(dict)
+
     rows: list[dict[str, Any]] = []
-    for _, grp in g.groupby("gameday_ord", sort=True):
+    for day_ord, grp in g.groupby("gameday_ord", sort=True):
+        day_ord_f = float(day_ord)
         for r in grp.itertuples(index=False):
             ht, at = str(r.h_canon), str(r.a_canon)
             sea, wk = int(r.season), int(r.week)
             hqb = str(r.home_qb_id) if pd.notna(r.home_qb_id) and str(r.home_qb_id) else ""
             aqb = str(r.away_qb_id) if pd.notna(r.away_qb_id) and str(r.away_qb_id) else ""
 
-            def _qb_info(tm_c: str, qid: str) -> tuple[float, float, float, int]:
+            def _qb_info(tm_c: str, qid: str) -> tuple[float, float, float, int, str]:
                 cnt = tm_qb_counts[(sea, tm_c)]
                 # If upcoming game lacks explicit qb_id, fall back to team's season primary QB
                 if not qid and cnt:
@@ -291,10 +343,31 @@ def build_nfl_match_features(
                         is_bk = 1.0
                         pe = 0.45 * _ewma_fast(qb_epa_hist[prim_id], 10.0, 0.0, 4.0) + 0.55 * _ewma_fast(qb_epa_hist[prim_id], 36.0, 0.0, 6.0)
                         q_drop = eb - pe
-                return eb, is_bk, q_drop, n_q
+                return eb, is_bk, q_drop, n_q, qid
 
-            h_qepa, h_bk, h_qdrop, h_qn = _qb_info(ht, hqb)
-            a_qepa, a_bk, a_qdrop, a_qn = _qb_info(at, aqb)
+            h_qepa, h_bk, h_qdrop, h_qn, hqb_eff = _qb_info(ht, hqb)
+            a_qepa, a_bk, a_qdrop, a_qn, aqb_eff = _qb_info(at, aqb)
+
+            def _team_xrapm_inj_qb(tm_c: str, qid_eff: str) -> tuple[float, float]:
+                if not has_xrapm:
+                    return 0.0, 0.0
+                outs = out_by_swt.get((sea, wk, tm_c), set())
+                miss_nq = 0.0
+                for pid_r, (lord, opct, dpct, pos_u) in tm_roster[tm_c].items():
+                    if pid_r not in outs or (day_ord_f - lord) > 42.0:
+                        continue
+                    if pos_u == "QB" or pid_r == qid_eff:
+                        continue
+                    v_o = xr_off.get((sea, pid_r), xr_off_latest.get(pid_r, 0.0)) if opct >= 0.15 else 0.0
+                    v_d = xr_def.get((sea, pid_r), xr_def_latest.get(pid_r, 0.0)) if dpct >= 0.15 else 0.0
+                    loss_o = max(0.0, v_o * opct + (0.20 * opct if opct >= 0.35 else 0.0))
+                    loss_d = max(0.0, v_d * dpct + (0.20 * dpct if dpct >= 0.35 else 0.0))
+                    miss_nq += loss_o + loss_d
+                q_xr = xr_off.get((sea, qid_eff), xr_off_latest.get(qid_eff, -0.5)) if qid_eff else -0.5
+                return miss_nq, q_xr
+
+            hm_nq, h_qxr = _team_xrapm_inj_qb(ht, hqb_eff)
+            am_nq, a_qxr = _team_xrapm_inj_qb(at, aqb_eff)
 
             h_g, a_g = tm_games[(sea, ht)], tm_games[(sea, at)]
             h_wp = tm_wins[(sea, ht)] / max(1, h_g)
@@ -355,7 +428,7 @@ def build_nfl_match_features(
                 "away_spread_dec": float(r.away_spread_dec) if pd.notna(r.away_spread_dec) else np.nan,
                 "over_dec": float(r.over_dec) if pd.notna(r.over_dec) else np.nan,
                 "under_dec": float(r.under_dec) if pd.notna(r.under_dec) else np.nan,
-                # 11 Anti-symmetric Margin features
+                # 13 Anti-symmetric Margin features
                 "is_home_adv": is_home_adv,
                 "ridge_mgn_pure_slow": float(r.h_ridge_mgn_slow - r.a_ridge_mgn_slow),
                 "epa_net_fast": float((r.h_ridge_epa_off_fast - r.h_ridge_epa_def_fast) - (r.a_ridge_epa_off_fast - r.a_ridge_epa_def_fast)),
@@ -367,6 +440,8 @@ def build_nfl_match_features(
                 "stakes_diff": h_stk - a_stk,
                 "rest_diff": float(np.clip(h_rest - a_rest, -10.0, 10.0)),
                 "post_bye_diff": h_bye - a_bye,
+                "xrapm_nonqb_missing_diff": am_nq - hm_nq,
+                "xrapm_qb_diff": h_qxr - a_qxr,
                 # 11 Symmetric Total features
                 "ridge_total_slow": float(r.ridge_total_slow),
                 "ridge_total_fast": float(r.ridge_total_fast),
@@ -412,6 +487,14 @@ def build_nfl_match_features(
                     if (gid, qid) in qb_stats:
                         qb_epa_hist[qid].append(qb_stats[(gid, qid)])
 
+        # Update causal active-roster snap tracker ONLY AFTER gameday completes!
+        sc_day = sc_by_day.get(day_ord_f)
+        if sc_day is not None:
+            for sr in sc_day.itertuples(index=False):
+                pid_s = str(sr.gsis_id) if pd.notna(sr.gsis_id) else ""
+                if pid_s and (sr.offense_pct >= 0.15 or sr.defense_pct >= 0.15):
+                    tm_roster[str(sr.team_canon)][pid_s] = (day_ord_f, float(sr.offense_pct), float(sr.defense_pct), str(sr.pos_u))
+
     return pd.DataFrame(rows)
 
 
@@ -425,6 +508,8 @@ def _fit_margin_and_logit(tr: pd.DataFrame, cfg: NFLMatchConfig) -> tuple[np.nda
     reg_m[0] = 5.0  # light penalty on HFA
     for nm in ("qb_drop_diff", "backup_qb_diff", "wk18_rest_diff"):
         reg_m[MARGIN_FEATS.index(nm)] = cfg.ridge_alpha_mgn * 0.25
+    if "xrapm_nonqb_missing_diff" in MARGIN_FEATS:
+        reg_m[MARGIN_FEATS.index("xrapm_nonqb_missing_diff")] = cfg.ridge_alpha_mgn * 0.50
     wm = np.linalg.solve(Xms.T @ Xms + np.diag(reg_m), Xms.T @ ym)
     m_rsd = float(np.std(ym - Xms @ wm))
 

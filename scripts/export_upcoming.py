@@ -60,10 +60,14 @@ def export_upcoming_nfl(
     ngs_p = _opt_parquet(cache_dir, "ngs_passing.parquet")
     ngs_ru = _opt_parquet(cache_dir, "ngs_rushing.parquet")
     ngs_re = _opt_parquet(cache_dir, "ngs_receiving.parquet")
+    dcharts = _opt_parquet(cache_dir, "nfl_depth_charts_all.parquet")
+    xrapm_asof = _opt_parquet(cache_dir, "nfl_xrapm_by_season_asof.parquet")
 
-    # 1) Build match features including upcoming unplayed games
+    # 1) Build match features including upcoming unplayed games (Match v5 with causal xRAPM)
     mdf_all = build_nfl_match_features(
-        games, player_week=pw, pbp_team_game=pbp_t, min_season=2018, include_upcoming=True
+        games, player_week=pw, pbp_team_game=pbp_t,
+        injuries=injs, snap_counts=snaps, xrapm_asof=xrapm_asof,
+        min_season=2018, include_upcoming=True,
     )
     comp = mdf_all[mdf_all["actual_margin"].notna()].copy()
     max_season = int(comp["season"].max())
@@ -155,6 +159,7 @@ def export_upcoming_nfl(
         pbp_player_game=pbp_p, pbp_team_game=pbp_t, ridge_ratings=rr,
         match_script_df=mscript_full, players_bio=players,
         ngs_passing=ngs_p, ngs_rushing=ngs_ru, ngs_receiving=ngs_re,
+        depth_charts=dcharts, xrapm_asof=xrapm_asof,
         return_state=True,
     )
     prop_models = fit_nfl_player_prop_models(
@@ -166,20 +171,21 @@ def export_upcoming_nfl(
     up_pfeat = build_upcoming_player_features(
         up_games_raw, causal_state, ridge_ratings=rr,
         match_script_df=mscript_full, weather_overrides=wx_overrides,
+        depth_charts=dcharts,
     )
     prop_records = predict_upcoming_props(prop_models, up_pfeat)
 
     generated_at = pd.Timestamp.now("UTC").isoformat()
     match_payload = {
         "generated_at": generated_at,
-        "model_version": "gridiron_match_v4_market_free",
+        "model_version": "gridiron_match_v5_xrapm_market_free",
         "market_free": True,
         "n_games": len(match_records),
         "games": match_records,
     }
     prop_payload = {
         "generated_at": generated_at,
-        "model_version": "gridiron_props_v2_ensemble3_market_free",
+        "model_version": "gridiron_props_v2.2_ensemble3_market_free",
         "market_free": True,
         "n_games": int(up_games_raw["game_id"].nunique()) if not up_games_raw.empty else 0,
         "n_projections": len(prop_records),
