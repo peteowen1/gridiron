@@ -105,12 +105,14 @@ def compute_player_epv_wpa_credit(
     ay = pd.to_numeric(scrim.get("air_yards", 0), errors="coerce").fillna(0.0).to_numpy(float)
     yg = pd.to_numeric(scrim.get("yards_gained", 0), errors="coerce").fillna(0.0).to_numpy(float)
 
+    # Balanced air-yards / YAC pass credit: WR earns ~55% on screens/YAC and ~42-50% on downfield routes
+    # (prevents 2x penalty on deep/intermediate alpha WRs vs bubble-screen YAC receivers!)
     air_ratio = np.where(yg > 1.0, np.clip(ay / np.maximum(1.0, yg), 0.15, 0.90), 0.55)
-    qb_comp_share = 0.25 + 0.50 * air_ratio
+    qb_comp_share = 0.42 + 0.18 * air_ratio
 
     qb_share = np.where(
         is_pass,
-        np.where(is_sack | (~has_rec), 1.0, np.where(is_comp, qb_comp_share, 0.72)),
+        np.where(is_sack | (~has_rec), 1.0, np.where(is_comp, qb_comp_share, 0.65)),
         0.0,
     )
     rec_share = np.where(is_pass & has_rec & (~is_sack), 1.0 - qb_share, 0.0)
@@ -189,7 +191,8 @@ def build_rich_spm_table(
     for c in ("epv_total", "wpa_neutral_total", "epv_pass", "epv_rec", "epv_rush", "epv_def", "total_snaps"):
         pc[f"_w_{c}"] = pc[c].to_numpy(float) * pc["_sw"].to_numpy(float)
     pc_g = pc.groupby("player_id", as_index=False)[[f"_w_{c}" for c in ("epv_total", "wpa_neutral_total", "epv_pass", "epv_rec", "epv_rush", "epv_def", "total_snaps")]].sum()
-    sn_w = np.maximum(30.0, pc_g["_w_total_snaps"].to_numpy(float))
+    # Empirical-Bayes prior denominator (+300 weighted snaps) prevents small-sample SPM blowups
+    sn_w = pc_g["_w_total_snaps"].to_numpy(float) + 300.0
     out = pd.DataFrame({
         "player_id": pc_g["player_id"],
         "epv_s": pc_g["_w_epv_total"].to_numpy(float) / sn_w,
@@ -220,9 +223,9 @@ def build_rich_spm_table(
             tmp["_cpoe_num"] = cpoe * att * sw
             tmp["_att_w"] = att * sw
             box = tmp.groupby("player_id", as_index=False).sum()
-            box["b_cpoe"] = box["_cpoe_num"] / np.maximum(20.0, box["_att_w"])
+            box["b_cpoe"] = box["_cpoe_num"] / (box["_att_w"] + 150.0)
             out = out.merge(box.drop(columns=["_cpoe_num", "_att_w"]), on="player_id", how="outer").fillna(0.0)
-            sn = np.maximum(40.0, out["snaps_w"].to_numpy(float))
+            sn = out["snaps_w"].to_numpy(float) + 300.0
             rename_map = {
                 "def_sacks": "b_sacks_s", "def_qb_hits": "b_qbhit_s", "def_interceptions": "b_ints_s",
                 "def_pass_defended": "b_pd_s", "def_tackles_for_loss": "b_tfl_s", "def_tackles_solo": "b_tkl_s",
@@ -383,11 +386,10 @@ def fit_nfl_xrapm(
             if sg not in pos_map and pd.notna(ps): pos_map[sg] = str(ps)
             if sg not in name_map and pd.notna(nm): name_map[sg] = str(nm)
 
-        gm = m_missing.groupby(["game_id", "posteam", "defteam", "home_team"], as_index=False).agg(
+        gm = m_missing.groupby(["game_id", "posteam", "defteam", "home_team", "play_type"], as_index=False).agg(
             n_plays=("delta_epv_geo", "size"),
             mean_epv=("delta_epv_geo", "mean"),
             time_w=("time_w", "mean"),
-            pass_rate=("play_type", lambda s: float((s == "pass").mean())),
             is_dome=("is_dome", "mean") if "is_dome" in m_missing.columns else ("delta_epv_geo", lambda s: 0.0),
         )
         sc_by_gt = {k: grp for k, grp in sc.groupby(["game_id", "team"])}
@@ -405,9 +407,10 @@ def fit_nfl_xrapm(
             for pid, pct in zip(def_act["gsis_id"], def_act["defense_pct"]):
                 row_idx.append(cur_row); col_idx.append(_get_col(str(pid), "def")); data_val.append(-float(pct))
             y_list.append(float(r.mean_epv))
-            w_list.append(float(r.n_plays) * float(r.time_w) * 0.65)
-            play_kind.append(-1)
-            ctrl_rows.append((1.0 if str(r.posteam) == str(r.home_team) else 0.0, float(r.pass_rate), float(r.is_dome)))
+            w_list.append(float(r.n_plays) * float(r.time_w) * 0.85)
+            is_p_live = 1.0 if str(r.play_type) == "pass" else 0.0
+            play_kind.append(1 if is_p_live > 0.5 else 0)
+            ctrl_rows.append((1.0 if str(r.posteam) == str(r.home_team) else 0.0, is_p_live, float(r.is_dome)))
             cur_row += 1
 
     n_rows = cur_row
@@ -448,6 +451,7 @@ def fit_nfl_xrapm(
             pids_list = [pid for pid, _ in idx_to_key]
             sides_arr = np.array([side for _, side in idx_to_key])
             pos_arr = np.array(positions)
+            snaps_w_arr = spm_idx.reindex(pids_list)["snaps_w"].fillna(0.0).to_numpy(dtype=np.float64)
 
             for grp_mask, fcols in (
                 ((sides_arr == "off") & (pos_arr == "QB"), SPM_FEATS_QB),
@@ -466,8 +470,10 @@ def fit_nfl_xrapm(
                 Xs = (Xfit - mu_g) / sd_g
                 Xsw = Xs * wfit[:, None]
                 b_spm = np.linalg.solve(Xsw.T @ Xsw + 60.0 * np.eye(len(fcols)), Xsw.T @ (yfit * wfit))
-                pred_spm = ((Xg_all[grp_mask] - mu_g) / sd_g) @ b_spm
-                pred_spm = np.clip(pred_spm - np.mean(pred_spm), -0.12, 0.12)
+                pred_raw = ((Xg_all[grp_mask] - mu_g) / sd_g) @ b_spm
+                pred_ctr = pred_raw - float(np.mean(Xs @ b_spm))
+                rel = snaps_w_arr[grp_mask] / (snaps_w_arr[grp_mask] + 250.0)
+                pred_spm = np.clip(pred_ctr * rel, -0.12, 0.12)
                 spm_prior[:n_players][grp_mask] = cfg.spm_prior_weight * pred_spm
 
     # 3) Bayesian-Prior xRAPM: solve residual around SPM prior
