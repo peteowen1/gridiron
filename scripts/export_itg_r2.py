@@ -93,7 +93,7 @@ def build_itg_r2_parquets(
             if c in xr.columns
         ]
         xr_c = _downcast_for_browser(xr[keep_xr].sort_values("xrapm_pts_per_game", ascending=False))
-        p = out_dir / "nfl_xrapm_ratings.parquet"
+        p = out_dir / "xrapm.parquet"
         xr_c.to_parquet(p, index=False, compression="snappy")
         summary[p.name] = {"rows": len(xr_c), "kb": round(p.stat().st_size / 1024.0, 1)}
 
@@ -140,7 +140,7 @@ def build_itg_r2_parquets(
         sk_all = _downcast_for_browser(
             pd.concat(skill_frames, ignore_index=True).sort_values(["category", "pts_per_game"], ascending=[True, False])
         )
-        p = out_dir / "nfl_skill_players.parquet"
+        p = out_dir / "skill-players.parquet"
         sk_all.to_parquet(p, index=False, compression="snappy")
         summary[p.name] = {"rows": len(sk_all), "kb": round(p.stat().st_size / 1024.0, 1)}
 
@@ -186,7 +186,7 @@ def build_itg_r2_parquets(
         co_all = _downcast_for_browser(
             pd.concat(c_frames, ignore_index=True).sort_values(["role", "total_pts_per_game"], ascending=[True, False])
         )
-        p = out_dir / "nfl_coaches_ratings.parquet"
+        p = out_dir / "coaches.parquet"
         co_all.to_parquet(p, index=False, compression="snappy")
         summary[p.name] = {"rows": len(co_all), "kb": round(p.stat().st_size / 1024.0, 1)}
 
@@ -194,7 +194,7 @@ def build_itg_r2_parquets(
     rf = _read_opt(cache_dir, "nfl_skill_ratings_referees.parquet")
     if not rf.empty:
         rf_c = _downcast_for_browser(rf.sort_values("ref_pen_yds_delta", ascending=False))
-        p = out_dir / "nfl_referees_ratings.parquet"
+        p = out_dir / "referees.parquet"
         rf_c.to_parquet(p, index=False, compression="snappy")
         summary[p.name] = {"rows": len(rf_c), "kb": round(p.stat().st_size / 1024.0, 1)}
 
@@ -230,7 +230,7 @@ def build_itg_r2_parquets(
                     "temp_f": wx.get("temp_f"),
                 })
             um_df = _downcast_for_browser(pd.DataFrame(rows_m))
-            p = out_dir / "nfl_upcoming_matches.parquet"
+            p = out_dir / "matches.parquet"
             um_df.to_parquet(p, index=False, compression="snappy")
             summary[p.name] = {"rows": len(um_df), "kb": round(p.stat().st_size / 1024.0, 1)}
 
@@ -248,6 +248,7 @@ def upload_to_r2(out_dir: pathlib.Path, filenames: list[str]) -> dict[str, str]:
             f"{R2_BUCKET}/{R2_PREFIX}/{fn}",
             "--file", str(fpath),
             "--content-type", "application/octet-stream",
+            "--cache-control", "public, max-age=300",
             "--remote",
         ]
         cp = subprocess.run(cmd, capture_output=True, text=True, shell=True)
