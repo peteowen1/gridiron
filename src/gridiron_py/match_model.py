@@ -34,7 +34,7 @@ from .distributions import (
 )
 from .evaluation import american_to_decimal, binary_logloss, devig_power_pair, paired_bootstrap_diff
 from .ratings import RidgeRatingConfig, build_causal_ridge_team_ratings
-from .weather import is_stadium_enclosed
+from .weather import is_stadium_enclosed, simulate_forecast_parity_weather
 
 # 12 strictly anti-symmetric Margin features (swapping H<->A negates every feature!)
 MARGIN_FEATS: tuple[str, ...] = (
@@ -264,6 +264,7 @@ def build_nfl_match_features(
     snap_counts: pd.DataFrame | None = None,
     xrapm_asof: pd.DataFrame | None = None,
     depth_charts: pd.DataFrame | None = None,
+    forecast_weather: pd.DataFrame | None = None,
     min_season: int = 2018,
     include_upcoming: bool = False,
     config: NFLMatchConfig | None = None,
@@ -271,7 +272,10 @@ def build_nfl_match_features(
     """Build strictly causal pre-game NFL match features (gameday < current_gameday).
 
     Zero market inputs enter any model feature column. Vegas closing lines/odds are retained
-    strictly as offline benchmark columns.
+    strictly as offline benchmark columns. When ``forecast_weather`` (Open-Meteo
+    ``historical_forecast`` cache) is supplied, 2021+ games use honest pre-game forecast
+    wind/temp (eliminating 45-83% nflverse missingness) and pre-2021 games apply
+    ``sportweather`` forecast-parity decay.
     """
     cfg = config or NFLMatchConfig()
     g = games.copy()
@@ -282,6 +286,25 @@ def build_nfl_match_features(
     if not include_upcoming:
         g = g[g["home_score"].notna() & g["away_score"].notna()].copy()
     g = g.sort_values(["gameday_dt", "game_id"]).reset_index(drop=True)
+
+    if forecast_weather is not None and not forecast_weather.empty:
+        fc_sub = forecast_weather[["game_id", "fc_temp_f", "fc_wind_mph"]].drop_duplicates("game_id")
+        g = g.merge(fc_sub, on="game_id", how="left")
+        pre21 = g["season"] < 2021
+        if pre21.any():
+            t_col = pd.to_numeric(g.loc[pre21, "temp"], errors="coerce").to_numpy(dtype=np.float64) if "temp" in g.columns else np.full(int(pre21.sum()), np.nan)
+            w_col = pd.to_numeric(g.loc[pre21, "wind"], errors="coerce").to_numpy(dtype=np.float64) if "wind" in g.columns else np.full(int(pre21.sum()), np.nan)
+            t_sim, w_sim = simulate_forecast_parity_weather(t_col, w_col, lead_days=1.5, seed=42)
+            g.loc[pre21, "fc_temp_f"] = t_sim
+            g.loc[pre21, "fc_wind_mph"] = w_sim
+        if "temp" in g.columns:
+            g["temp"] = g["fc_temp_f"].fillna(pd.to_numeric(g["temp"], errors="coerce"))
+        else:
+            g["temp"] = g["fc_temp_f"]
+        if "wind" in g.columns:
+            g["wind"] = g["fc_wind_mph"].fillna(pd.to_numeric(g["wind"], errors="coerce"))
+        else:
+            g["wind"] = g["fc_wind_mph"]
 
     team_map = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
     g["h_canon"] = g["home_team"].astype(str).replace(team_map)

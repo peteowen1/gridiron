@@ -46,7 +46,7 @@ PROP_SPECS: dict[str, dict[str, Any]] = {
     "passing_yards": {"positions": ("QB",), "min_prev_games": 2, "kind": "continuous", "dist": "normal", "floor_sd": 25.0},
     "passing_tds": {"positions": ("QB",), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.5},
     "rushing_yards": {"positions": ("RB", "QB"), "min_prev_games": 2, "kind": "continuous", "dist": "normal_gamma", "floor_sd": 8.0},
-    "receiving_yards": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "continuous", "dist": "gamma", "floor_sd": 8.0},
+    "receiving_yards": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "continuous", "dist": "normal_gamma", "floor_sd": 8.0},
     "receptions": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.6},
     "anytime_td": {"positions": ("RB", "WR", "TE", "QB"), "min_prev_games": 2, "kind": "binary", "dist": "bernoulli", "floor_sd": 0.0},
 }
@@ -119,6 +119,55 @@ RUSH_EXTRA_COLS: tuple[str, ...] = (
     "tm_ol_xrapm_rush",
     "opp_f7_xrapm_rush",
     "ol_vs_f7_xrapm_rush",
+)
+
+# Clean scoped WR/TE/RB DARKO fast-role + slow-EB feature set for receiving_yards (v2.4)
+REC_YARDS_COLS: tuple[str, ...] = (
+    "receiving_yards_fast", "receiving_yards_slow",
+    "receptions_fast", "receptions_slow",
+    "tshare_ewma_fast", "tshare_ewma_slow",
+    "wopr_ewma", "air_yards_share_ewma",
+    "snap_ewma_fast", "snap_ewma_slow",
+    "snap_last1", "snap_last2",
+    "tgt_last1", "tgt_last2", "tgt_last3",
+    "tgt_ewma_fast", "tgt_ewma_slow",
+    "rcy_last1", "rcy_last2", "rcy_last3",
+    "rec_last3", "role_surge_targets", "role_surge_tshare",
+    "exp_targets_share", "exp_rcy_vol",
+    "ypt_ewma", "catch_rate_ewma", "rec_adot_ewma", "deep_tgt_ewma", "yac_per_rec_ewma",
+    "ngs_sep_ewma", "ngs_yac_oe_ewma",
+    "rz_targets_ewma", "missing_team_tshare_recent",
+    "team_qb_epa", "team_qb_is_backup",
+    "tm_proe_ewma", "tm_plays_ewma", "opp_plays_ewma",
+    "opp_rec_allow", "opp_ridge_pass_def", "opp_ridge_pts_def",
+    "script_total", "script_team_spread",
+    "is_home", "is_dome", "wind_cap20", "outdoor_cold", "rest_diff",
+    "player_age", "years_exp", "draft_pedigree", "n_prev_log",
+    "self_questionable", "self_limited", "self_dnp",
+    "pos_is_wr", "pos_is_te", "pos_is_rb",
+)
+
+# Clean scoped Red-Zone / Goal-Line / Role feature set for anytime_td (v2.4)
+ANYTIME_TD_COLS: tuple[str, ...] = (
+    "anytime_td_fast", "anytime_td_slow",
+    "td_ewma_fast", "td_ewma_slow",
+    "rz_touch_share_ewma", "i10_touch_share_ewma", "gl_touch_share_ewma",
+    "rz_exp_touches", "i10_exp_touches", "gl_exp_touches",
+    "team_exp_tds", "rz_targets_ewma", "rz_carries_ewma",
+    "tshare_ewma_fast", "tshare_ewma_slow", "wopr_ewma",
+    "carry_ewma_fast", "carry_ewma_slow",
+    "car_last2", "carry_share_last2", "exp_carries_share", "eff_rb_rank", "is_eff_rb1", "rb1_inj_promo",
+    "tgt_last2", "exp_targets_share", "missing_team_tshare_recent", "missing_team_carries_recent",
+    "tm_rz_trips_ewma", "script_team_pts",
+    "snap_ewma_fast", "snap_ewma_slow", "snap_last2",
+    "rushing_yards_fast", "receiving_yards_fast",
+    "team_qb_epa", "team_qb_is_backup",
+    "opp_td_allow", "opp_ridge_pts_def", "opp_ridge_pass_def", "opp_ridge_rush_def",
+    "script_total", "script_team_spread",
+    "is_home", "is_dome", "wind_cap20", "outdoor_cold",
+    "player_age", "draft_pedigree", "n_prev_log",
+    "self_questionable", "self_limited", "self_dnp",
+    "pos_is_rb", "pos_is_wr", "pos_is_te", "pos_is_qb",
 )
 
 DEFAULT_SIGMA_EXTRA_COLS: tuple[str, ...] = ("snap_ewma_fast", "outdoor_wind", "script_total")
@@ -481,6 +530,10 @@ def _prop_filter(df: pd.DataFrame, prop: str) -> pd.DataFrame:
 def _prop_feature_cols(prop: str) -> tuple[str, ...]:
     if prop == "passing_yards":
         return PASS_YARDS_COLS
+    if prop == "receiving_yards":
+        return REC_YARDS_COLS
+    if prop == "anytime_td":
+        return ANYTIME_TD_COLS
     if prop == "rushing_yards":
         return (f"{prop}_fast", f"{prop}_slow", *SHARED_CONTEXT_COLS, *RUSH_EXTRA_COLS)
     return (f"{prop}_fast", f"{prop}_slow", *SHARED_CONTEXT_COLS)
@@ -489,6 +542,10 @@ def _prop_feature_cols(prop: str) -> tuple[str, ...]:
 def _prop_feature_matrix(df: pd.DataFrame, prop: str) -> np.ndarray:
     if prop == "passing_yards":
         return df[list(PASS_YARDS_COLS)].to_numpy(dtype=np.float64)
+    if prop == "receiving_yards":
+        return df[list(REC_YARDS_COLS)].to_numpy(dtype=np.float64)
+    if prop == "anytime_td":
+        return df[list(ANYTIME_TD_COLS)].to_numpy(dtype=np.float64)
     opp_col = {
         "passing_yards": "opp_pass_allow",
         "passing_tds": "opp_pass_td_allow",
@@ -712,7 +769,7 @@ def _extract_player_feature_dict(
     yexp = float(max(0, season - bio_rookie[pid])) if pid in bio_rookie else 3.0
     dped = bio_draft.get(pid, 0.18)
 
-    # Strictly causal ultra-fast RB role, team carry share, depth-chart promotion, and OL/Front-7 xRAPM
+    # Strictly causal ultra-fast RB & WR/TE DARKO role histories
     if st is None:
         h_car: list[float] = []
         h_ry: list[float] = []
@@ -721,6 +778,11 @@ def _extract_player_feature_dict(
         h_tm: list[str] = []
         h_qpy: list[float] = []
         h_qatt: list[float] = []
+        h_tgt: list[float] = []
+        h_rcy: list[float] = []
+        h_rec: list[float] = []
+        tgt_f = tsh_f * 32.0
+        tgt_s = tsh_s * 32.0
     else:
         h_car = st["h_car"]
         h_ry = st["h_ry"]
@@ -729,6 +791,11 @@ def _extract_player_feature_dict(
         h_tm = st["h_tm"]
         h_qpy = st["h_qpy"]
         h_qatt = st["h_qatt"]
+        h_tgt = st["h_tgt"]
+        h_rcy = st["h_rcy"]
+        h_rec = st["h_rec"]
+        tgt_f = st["tgt_f"].get(tsh_f * 32.0, pk_f)
+        tgt_s = st["tgt_s"].get(tsh_s * 32.0, pk_s)
 
     def _qb_ew(vals: list[float], hl: float, prior: float, k: float) -> float:
         if not vals:
@@ -784,6 +851,22 @@ def _extract_player_feature_dict(
     exp_ry_volume = exp_car_total * ypc_v
     role_surge = car_l2 - car_s
     role_surge_abs = abs(role_surge) + 8.0 * rb1_inj_promo + 5.0 * is_new_tm
+
+    # DARKO fast-role receiving features (strictly causal)
+    tgt_l1 = _mean_last(h_tgt, 1, tgt_f)
+    tgt_l2 = _mean_last(h_tgt, 2, tgt_f)
+    tgt_l3 = _mean_last(h_tgt, 3, tgt_f)
+    rcy_l1 = _mean_last(h_rcy, 1, rcy_f)
+    rcy_l2 = _mean_last(h_rcy, 2, rcy_f)
+    rcy_l3 = _mean_last(h_rcy, 3, rcy_f)
+    rec_l3 = _mean_last(h_rec, 3, rec_f)
+    tm_pl_v = tm_plays[tm].get(62.0, 4.0)
+    tm_pr_v = tm_proe[tm].get(0.0, 4.0)
+    tm_pa_est = float(np.clip(tm_pl_v * (0.56 + tm_pr_v), 20.0, 48.0))
+    exp_tgt_share = tsh_f * tm_pa_est
+    exp_rcy_vol = exp_tgt_share * float(np.clip(ypt_v, 4.0, 14.0))
+    role_surge_tgt = tgt_l2 - tgt_s
+    role_surge_tsh = tsh_f - tsh_s
 
     return {
         "game_id": game_id,
@@ -911,6 +994,20 @@ def _extract_player_feature_dict(
         "tm_ol_xrapm_rush": ol_xr_rush,
         "opp_f7_xrapm_rush": f7_xr_rush,
         "ol_vs_f7_xrapm_rush": ol_xr_rush - f7_xr_rush,
+        # DARKO fast-role receiving features (v2.4)
+        "tgt_last1": tgt_l1,
+        "tgt_last2": tgt_l2,
+        "tgt_last3": tgt_l3,
+        "tgt_ewma_fast": tgt_f,
+        "tgt_ewma_slow": tgt_s,
+        "rcy_last1": rcy_l1,
+        "rcy_last2": rcy_l2,
+        "rcy_last3": rcy_l3,
+        "rec_last3": rec_l3,
+        "role_surge_targets": role_surge_tgt,
+        "role_surge_tshare": role_surge_tsh,
+        "exp_targets_share": exp_tgt_share,
+        "exp_rcy_vol": exp_rcy_vol,
     }
 
 
@@ -1172,6 +1269,8 @@ def _build_causal_state_and_features(
             "n": 0, "last_ord": -1e9, "last_team": "", "last_pos": "", "last_name": "",
             "h_car": [], "h_ry": [], "h_sn": [], "h_csh": [], "h_tm": [],
             "h_qpy": [], "h_qatt": [],
+            "h_tgt": [], "h_rcy": [], "h_rec": [],
+            "tgt_f": _ScalarEWMA(fast_hl), "tgt_s": _ScalarEWMA(slow_hl),
             "snap_f": _ScalarEWMA(fast_hl), "snap_s": _ScalarEWMA(slow_hl),
             "tsh_f": _ScalarEWMA(fast_hl), "tsh_s": _ScalarEWMA(slow_hl),
             "wopr": _ScalarEWMA(fast_hl), "ay_sh": _ScalarEWMA(fast_hl),
@@ -1314,8 +1413,13 @@ def _build_causal_state_and_features(
             st["h_sn"].append(float(r.offense_pct))
             st["h_csh"].append(csh_v)
             st["h_tm"].append(tm_c)
+            st["h_tgt"].append(float(r.targets))
+            st["h_rcy"].append(float(r.receiving_yards))
+            st["h_rec"].append(float(r.receptions))
             if len(st["h_car"]) > 12:
                 del st["h_car"][:-12]; del st["h_ry"][:-12]; del st["h_sn"][:-12]; del st["h_csh"][:-12]; del st["h_tm"][:-12]
+                del st["h_tgt"][:-12]; del st["h_rcy"][:-12]; del st["h_rec"][:-12]
+            st["tgt_f"].update(float(r.targets)); st["tgt_s"].update(float(r.targets))
             # Injury-exit-safe QB starter history (only update when QB played >=65% snaps or >=18 att)
             if str(r.position) == "QB" and (float(r.offense_pct) >= 0.65 or float(r.attempts) >= 18.0):
                 st["h_qpy"].append(float(r.passing_yards))
