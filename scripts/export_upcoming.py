@@ -185,7 +185,7 @@ def export_upcoming_nfl(
     }
     prop_payload = {
         "generated_at": generated_at,
-        "model_version": "gridiron_props_v2.2_ensemble3_market_free",
+        "model_version": "gridiron_props_v2.3_ensemble3_market_free",
         "market_free": True,
         "n_games": int(up_games_raw["game_id"].nunique()) if not up_games_raw.empty else 0,
         "n_projections": len(prop_records),

@@ -174,7 +174,7 @@ def main() -> None:
 
     # 2) Player Props v2 (6 props, 100% market-free 3-Family Ensemble + Proper Distributions!)
     print("\n" + "=" * 78)
-    print("LOCKED 2025-2026 NFL PLAYER PROPS v2.2 (6 PROPS, 3-FAMILY ENSEMBLE, market_free=True)")
+    print("LOCKED 2025-2026 NFL PLAYER PROPS v2.3 (6 PROPS, 3-FAMILY ENSEMBLE, market_free=True)")
     print("=" * 78)
     rr = build_causal_ridge_team_ratings(games, pbp_team_game=tbl["pbp_team"], min_season=2018)
     mscript = build_expanding_match_script(mdf)

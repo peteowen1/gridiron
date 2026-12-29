@@ -104,6 +104,18 @@ def gamma_crps(
     return 2.0 * pinball.mean(axis=1)
 
 
+def normal_over_prob(
+    mu: float | np.ndarray,
+    sigma: float | np.ndarray,
+    line: float,
+) -> np.ndarray:
+    """Return P(X > line) for heteroscedastic Normal with mean ``mu`` and std ``sigma``."""
+    m = np.asarray(mu, dtype=np.float64)
+    s = np.maximum(0.5, np.asarray(sigma, dtype=np.float64))
+    prob = 1.0 - norm.cdf((float(line) - m) / s)
+    return np.clip(prob, 0.005, 0.995)
+
+
 def student_t_over_prob(
     mu: float | np.ndarray,
     sigma: float | np.ndarray,
@@ -314,6 +326,8 @@ def alt_line_ladder(
             p = float(gamma_over_prob(mu, sigma, ln, p_zero=p_zero))
         elif prop == "rushing_yards":
             p = float(normal_gamma_over_prob(mu, sigma, ln, w_norm=0.50, p_zero=0.0))
+        elif prop == "passing_yards":
+            p = float(normal_over_prob(mu, sigma, ln))
         else:
             p = float(student_t_over_prob(mu, sigma, ln, df=10.0))
         out[f"{ln:.1f}+"] = round(p, 4)

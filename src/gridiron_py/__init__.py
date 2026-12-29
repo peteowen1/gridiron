@@ -10,6 +10,7 @@ from .distributions import (
     negbin_over_prob,
     normal_gamma_crps,
     normal_gamma_over_prob,
+    normal_over_prob,
     student_t_over_prob,
 )
 from .epv import (
@@ -56,6 +57,7 @@ from .player_props import (
     LinearHead,
     NFLPropConfig,
     NFLPropModels,
+    PASS_YARDS_COLS,
     PROP_SPECS,
     PropHead,
     RUSH_EXTRA_COLS,
@@ -115,6 +117,7 @@ __all__ = [
     "NFLXRAPMConfig",
     "NFL_CACHE_DIR",
     "NFL_VENUES",
+    "PASS_YARDS_COLS",
     "POS_LAMBDA_MAP",
     "PROP_SPECS",
     "PropHead",
@@ -167,6 +170,7 @@ __all__ = [
     "normal_crps",
     "normal_gamma_crps",
     "normal_gamma_over_prob",
+    "normal_over_prob",
     "paired_bootstrap_diff",
     "predict_over_prob",
     "predict_upcoming_props",

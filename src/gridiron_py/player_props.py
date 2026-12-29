@@ -36,19 +36,62 @@ from .distributions import (
     negbin_over_prob,
     normal_gamma_crps,
     normal_gamma_over_prob,
+    normal_over_prob,
     student_t_over_prob,
 )
 from .evaluation import binary_logloss, calibration_diagnostics, negbin_crps, normal_crps, paired_bootstrap_diff
 from .weather import is_stadium_enclosed
 
 PROP_SPECS: dict[str, dict[str, Any]] = {
-    "passing_yards": {"positions": ("QB",), "min_prev_games": 2, "kind": "continuous", "dist": "student_t", "floor_sd": 25.0},
+    "passing_yards": {"positions": ("QB",), "min_prev_games": 2, "kind": "continuous", "dist": "normal", "floor_sd": 25.0},
     "passing_tds": {"positions": ("QB",), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.5},
     "rushing_yards": {"positions": ("RB", "QB"), "min_prev_games": 2, "kind": "continuous", "dist": "normal_gamma", "floor_sd": 8.0},
     "receiving_yards": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "continuous", "dist": "gamma", "floor_sd": 8.0},
     "receptions": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.6},
     "anytime_td": {"positions": ("RB", "WR", "TE", "QB"), "min_prev_games": 2, "kind": "binary", "dist": "bernoulli", "floor_sd": 0.0},
 }
+
+# Clean 38-feature QB-only feature set for passing_yards (removes 40+ WR/RB noise cols & wind triple-counting)
+PASS_YARDS_COLS: tuple[str, ...] = (
+    "passing_yards_fast",
+    "passing_yards_slow",
+    "att_ewma_fast",
+    "att_ewma_slow",
+    "ypa_ewma",
+    "pass_epa_att_ewma",
+    "cpoe_ewma",
+    "ngs_ttt_ewma",
+    "qb_scrambles_ewma",
+    "rz_pass_att_ewma",
+    "player_age",
+    "years_exp",
+    "draft_pedigree",
+    "n_prev_log",
+    "self_questionable",
+    "self_limited",
+    "self_dnp",
+    "tm_proe_ewma",
+    "tm_plays_ewma",
+    "opp_plays_ewma",
+    "opp_def_sack_ewma",
+    "opp_ridge_pass_def",
+    "opp_ridge_pts_def",
+    "opp_pass_allow",
+    "script_total",
+    "script_team_spread",
+    "is_home",
+    "is_dome",
+    "wind_cap20",
+    "outdoor_cold",
+    "rest_diff",
+    "py_clean_fast",
+    "py_clean_slow",
+    "att_clean_fast",
+    "att_clean_slow",
+    "py_last3",
+    "att_last3",
+    "exp_py_vol",
+)
 
 # Rushing-specific ultra-fast role, carry share, unified depth-chart promotion, and OL/Front-7 xRAPM features
 # Scoped strictly to rushing_yards so passing/receiving/TD heads stay lean and undisturbed!
@@ -79,6 +122,7 @@ RUSH_EXTRA_COLS: tuple[str, ...] = (
 )
 
 DEFAULT_SIGMA_EXTRA_COLS: tuple[str, ...] = ("snap_ewma_fast", "outdoor_wind", "script_total")
+PASS_SIGMA_EXTRA_COLS: tuple[str, ...] = ("wind_cap20", "script_total")
 RUSH_SIGMA_EXTRA_COLS: tuple[str, ...] = ("snap_ewma_fast", "outdoor_wind", "script_total", "role_surge_abs", "rb1_inj_promo")
 
 _OL_POSITIONS: frozenset[str] = frozenset({"T", "OT", "LT", "RT", "G", "OG", "LG", "RG", "C", "OL"})
@@ -281,6 +325,8 @@ class PropHead:
             return gamma_over_prob(mu, sigma, line, p_zero=pz_i)
         if self.dist == "normal_gamma":
             return normal_gamma_over_prob(mu, sigma, line, w_norm=0.50, p_zero=0.0)
+        if self.dist == "normal":
+            return normal_over_prob(mu, sigma, line)
         return student_t_over_prob(mu, sigma, line, df=10.0)
 
 
@@ -311,6 +357,8 @@ def predict_over_prob(
         return float(gamma_over_prob(pred_mu, pred_sd, line, p_zero=p_zero))
     if dist == "normal_gamma":
         return float(normal_gamma_over_prob(pred_mu, pred_sd, line, w_norm=0.50, p_zero=0.0))
+    if dist == "normal":
+        return float(normal_over_prob(pred_mu, pred_sd, line))
     return float(student_t_over_prob(pred_mu, pred_sd, line, df=10.0))
 
 
@@ -348,7 +396,7 @@ def _fit_logit_core(X: np.ndarray, y: np.ndarray, l2: float) -> tuple[np.ndarray
     return w_opt[1:], float(w_opt[0]), mu, sd
 
 
-def _fit_lgbm(X: np.ndarray, y: np.ndarray, kind: str, *, fast: bool = False) -> Any:
+def _fit_lgbm(X: np.ndarray, y: np.ndarray, kind: str, *, fast: bool = False, use_rmse: bool = False) -> Any:
     import lightgbm as lgb
 
     n_est = 90 if fast else 180
@@ -362,7 +410,17 @@ def _fit_lgbm(X: np.ndarray, y: np.ndarray, kind: str, *, fast: bool = False) ->
         mdl.fit(X, y.astype(int))
         return mdl
 
-    # Tweedie (p=1.3) beat L2 & Huber on all 5 continuous/count NFL props on 2022-2024 WF!
+    if use_rmse:
+        mdl = lgb.LGBMRegressor(
+            objective="regression",
+            n_estimators=80 if fast else 150, learning_rate=lr, num_leaves=12, min_child_samples=45,
+            subsample=0.8, subsample_freq=1, colsample_bytree=0.75, reg_alpha=3.0, reg_lambda=20.0,
+            n_jobs=4, force_row_wise=True, random_state=42, verbose=-1,
+        )
+        mdl.fit(X, np.maximum(0.0, y))
+        return mdl
+
+    # Tweedie (p=1.3) beat L2 & Huber on skewed/count NFL props on 2022-2024 WF!
     mdl = lgb.LGBMRegressor(
         objective="tweedie", tweedie_variance_power=1.3,
         n_estimators=n_est, learning_rate=lr, num_leaves=15, min_child_samples=45,
@@ -373,20 +431,20 @@ def _fit_lgbm(X: np.ndarray, y: np.ndarray, kind: str, *, fast: bool = False) ->
     return mdl
 
 
-def _fit_catboost(X: np.ndarray, y: np.ndarray, kind: str, *, fast: bool = False) -> Any:
+def _fit_catboost(X: np.ndarray, y: np.ndarray, kind: str, *, fast: bool = False, depth: int = 5, l2_reg: float = 12.0) -> Any:
     from catboost import CatBoostClassifier, CatBoostRegressor
 
     iters = 160 if fast else 350
     lr = 0.045 if fast else 0.03
     if kind == "binary":
         mdl = CatBoostClassifier(
-            iterations=iters, learning_rate=lr, depth=5, l2_leaf_reg=12.0,
+            iterations=iters, learning_rate=lr, depth=depth, l2_leaf_reg=l2_reg,
             random_seed=42, verbose=0, thread_count=4,
         )
         mdl.fit(X, y.astype(int))
         return mdl
     mdl = CatBoostRegressor(
-        iterations=iters, learning_rate=lr, depth=5, l2_leaf_reg=12.0,
+        iterations=iters, learning_rate=lr, depth=depth, l2_leaf_reg=l2_reg,
         loss_function="RMSE", random_seed=42, verbose=0, thread_count=4,
     )
     mdl.fit(X, np.maximum(0.0, y))
@@ -421,12 +479,16 @@ def _prop_filter(df: pd.DataFrame, prop: str) -> pd.DataFrame:
 
 
 def _prop_feature_cols(prop: str) -> tuple[str, ...]:
+    if prop == "passing_yards":
+        return PASS_YARDS_COLS
     if prop == "rushing_yards":
         return (f"{prop}_fast", f"{prop}_slow", *SHARED_CONTEXT_COLS, *RUSH_EXTRA_COLS)
     return (f"{prop}_fast", f"{prop}_slow", *SHARED_CONTEXT_COLS)
 
 
 def _prop_feature_matrix(df: pd.DataFrame, prop: str) -> np.ndarray:
+    if prop == "passing_yards":
+        return df[list(PASS_YARDS_COLS)].to_numpy(dtype=np.float64)
     opp_col = {
         "passing_yards": "opp_pass_allow",
         "passing_tds": "opp_pass_td_allow",
@@ -657,12 +719,32 @@ def _extract_player_feature_dict(
         h_sn: list[float] = []
         h_csh: list[float] = []
         h_tm: list[str] = []
+        h_qpy: list[float] = []
+        h_qatt: list[float] = []
     else:
         h_car = st["h_car"]
         h_ry = st["h_ry"]
         h_sn = st["h_sn"]
         h_csh = st["h_csh"]
         h_tm = st["h_tm"]
+        h_qpy = st["h_qpy"]
+        h_qatt = st["h_qatt"]
+
+    def _qb_ew(vals: list[float], hl: float, prior: float, k: float) -> float:
+        if not vals:
+            return prior
+        arr = np.asarray(vals[-32:], dtype=np.float64)
+        w = np.power(0.5, np.arange(len(arr) - 1, -1, -1, dtype=np.float64) / hl)
+        return float((np.sum(w * arr) + k * prior) / (np.sum(w) + k))
+
+    py_cf = _qb_ew(h_qpy, 4.0, 225.0, 2.0) if pos == "QB" else 0.0
+    py_cs = _qb_ew(h_qpy, 16.0, 225.0, 4.0) if pos == "QB" else 0.0
+    att_cf = _qb_ew(h_qatt, 4.0, 32.0, 2.0) if pos == "QB" else 0.0
+    att_cs = _qb_ew(h_qatt, 16.0, 32.0, 4.0) if pos == "QB" else 0.0
+    py_l3 = float(np.mean(h_qpy[-3:])) if (pos == "QB" and h_qpy) else py_cf
+    att_l3 = float(np.mean(h_qatt[-3:])) if (pos == "QB" and h_qatt) else att_cf
+    exp_py_vol = att_cf * ypa_v
+    wind_cap20 = min(20.0, outdoor_wind)
 
     same_tm_idx = [i for i, t_prev in enumerate(h_tm) if t_prev == tm]
     is_new_tm = 1.0 if (h_tm and h_tm[-1] != tm) else 0.0
@@ -791,10 +873,14 @@ def _extract_player_feature_dict(
         "is_home": is_home,
         "is_dome": is_dome,
         "outdoor_wind": outdoor_wind,
+        "wind_cap20": wind_cap20,
         "wind_excess": wind_excess,
         "outdoor_cold": outdoor_cold,
         "rest_diff": rest_diff,
         "passing_yards_fast": py_f, "passing_yards_slow": py_s,
+        "py_clean_fast": py_cf, "py_clean_slow": py_cs,
+        "att_clean_fast": att_cf, "att_clean_slow": att_cs,
+        "py_last3": py_l3, "att_last3": att_l3, "exp_py_vol": exp_py_vol,
         "passing_tds_fast": ptd_f, "passing_tds_slow": ptd_s,
         "rushing_yards_fast": ry_f, "rushing_yards_slow": ry_s,
         "receiving_yards_fast": rcy_f, "receiving_yards_slow": rcy_s,
@@ -1085,6 +1171,7 @@ def _build_causal_state_and_features(
         return {
             "n": 0, "last_ord": -1e9, "last_team": "", "last_pos": "", "last_name": "",
             "h_car": [], "h_ry": [], "h_sn": [], "h_csh": [], "h_tm": [],
+            "h_qpy": [], "h_qatt": [],
             "snap_f": _ScalarEWMA(fast_hl), "snap_s": _ScalarEWMA(slow_hl),
             "tsh_f": _ScalarEWMA(fast_hl), "tsh_s": _ScalarEWMA(slow_hl),
             "wopr": _ScalarEWMA(fast_hl), "ay_sh": _ScalarEWMA(fast_hl),
@@ -1186,6 +1273,8 @@ def _build_causal_state_and_features(
             rec["receiving_yards"] = float(r.receiving_yards)
             rec["receptions"] = float(r.receptions)
             rec["anytime_td"] = float(r.anytime_td)
+            # Clean full-game training indicator for QB passing_yards (NEVER used as feature or eval filter!)
+            rec["_act_full_qb_game"] = 1.0 if (float(r.offense_pct) >= 0.70 or float(r.attempts) >= 18.0) else 0.0
             out_rows.append(rec)
 
         opp_p_g: dict[tuple[str, str], float] = defaultdict(float)
@@ -1227,6 +1316,12 @@ def _build_causal_state_and_features(
             st["h_tm"].append(tm_c)
             if len(st["h_car"]) > 12:
                 del st["h_car"][:-12]; del st["h_ry"][:-12]; del st["h_sn"][:-12]; del st["h_csh"][:-12]; del st["h_tm"][:-12]
+            # Injury-exit-safe QB starter history (only update when QB played >=65% snaps or >=18 att)
+            if str(r.position) == "QB" and (float(r.offense_pct) >= 0.65 or float(r.attempts) >= 18.0):
+                st["h_qpy"].append(float(r.passing_yards))
+                st["h_qatt"].append(float(r.attempts))
+                if len(st["h_qpy"]) > 32:
+                    del st["h_qpy"][:-32]; del st["h_qatt"][:-32]
             st["snap_f"].update(float(r.offense_pct)); st["snap_s"].update(float(r.offense_pct))
             st["tsh_f"].update(float(r.target_share)); st["tsh_s"].update(float(r.target_share))
             st["wopr"].update(float(r.wopr)); st["ay_sh"].update(float(r.air_yards_share))
@@ -1492,14 +1587,28 @@ def fit_nfl_player_prop_models(
     seasons = sorted(int(s) for s in tr_all["season"].unique())
 
     for prop, spec in PROP_SPECS.items():
-        sub = _prop_filter(tr_all, prop)
+        sub_eval = _prop_filter(tr_all, prop)
+        sub = sub_eval
         # Train rushing_yards strictly on RBs when sufficient data (removes QB snap=1.0 confound: -0.070 RB MAE)
         qb_rush_fb = False
         if prop == "rushing_yards":
             rbs = sub[sub["position"] == "RB"]
             if len(rbs) >= 300:
                 sub = rbs
+                sub_eval = rbs
                 qb_rush_fb = True
+        # Train passing_yards strictly on full-game QB starts (eliminates -7 yd mid-game injury exit bias;
+        # OOF sigma & test evaluation still run 100% honestly on ALL starting QB games!)
+        if prop == "passing_yards" and "_act_full_qb_game" in sub.columns:
+            fg_qbs = sub[sub["_act_full_qb_game"] > 0.5]
+            if len(fg_qbs) >= 300:
+                sub = fg_qbs
+
+        is_py = (prop == "passing_yards")
+        alpha_use = 80.0 if is_py else cfg.ridge_alpha
+        cb_depth = 4 if is_py else 5
+        cb_l2 = 18.0 if is_py else 12.0
+
         X = _prop_feature_matrix(sub, prop)
         y = sub[prop].to_numpy(dtype=np.float64)
         kind = spec["kind"]
@@ -1509,28 +1618,36 @@ def fit_nfl_player_prop_models(
             w, b, fmu, fsd = _fit_logit_core(X, y, l2=cfg.logit_l2)
             rsd = 0.0
         else:
-            w, b, fmu, fsd, rsd = _fit_ridge_core(X, y, alpha=cfg.ridge_alpha)
+            w, b, fmu, fsd, rsd = _fit_ridge_core(X, y, alpha=alpha_use)
 
         lgb_mdl = None
         cb_mdl = None
         w_lin, w_lgb, w_cb = 1.0, 0.0, 0.0
         if cfg.model_family == "lgbm" and len(sub) >= 300:
-            lgb_mdl = _fit_lgbm(X, y, kind)
+            lgb_mdl = _fit_lgbm(X, y, kind, use_rmse=is_py)
             w_lin, w_lgb, w_cb = 0.0, 1.0, 0.0
         elif cfg.model_family == "ensemble" and len(sub) >= 300:
-            lgb_mdl = _fit_lgbm(X, y, kind)
+            lgb_mdl = _fit_lgbm(X, y, kind, use_rmse=is_py)
             w_lin, w_lgb, w_cb = 0.50, 0.50, 0.0
         elif cfg.model_family == "ensemble3" and len(sub) >= 300:
-            lgb_mdl = _fit_lgbm(X, y, kind)
-            cb_mdl = _fit_catboost(X, y, kind)
-            w_lin, w_lgb, w_cb = cfg.w_lin, cfg.w_lgb, cfg.w_cb
+            lgb_mdl = _fit_lgbm(X, y, kind, use_rmse=is_py)
+            cb_mdl = _fit_catboost(X, y, kind, depth=cb_depth, l2_reg=cb_l2)
+            if is_py:
+                w_lin, w_lgb, w_cb = 0.55, 0.25, 0.20
+            else:
+                w_lin, w_lgb, w_cb = cfg.w_lin, cfg.w_lgb, cfg.w_cb
 
         # Chronological OOF on last 2 seasons inside train window for sigma / NegBin r / temp calibration
-        sig_cols = RUSH_SIGMA_EXTRA_COLS if prop == "rushing_yards" else DEFAULT_SIGMA_EXTRA_COLS
+        if prop == "rushing_yards":
+            sig_cols = RUSH_SIGMA_EXTRA_COLS
+        elif prop == "passing_yards":
+            sig_cols = PASS_SIGMA_EXTRA_COLS
+        else:
+            sig_cols = DEFAULT_SIGMA_EXTRA_COLS
         oof_y_list, oof_p_list, oof_n_list, oof_ex_list = [], [], [], []
         for s in seasons[1:][-2:]:
             s_tr = sub[sub["season"] < s]
-            s_va = sub[sub["season"] == s]
+            s_va = sub_eval[sub_eval["season"] == s]
             if len(s_tr) < 150 or len(s_va) < 30:
                 continue
             Xtr = _prop_feature_matrix(s_tr, prop)
@@ -1542,18 +1659,18 @@ def fit_nfl_player_prop_models(
                 p_lin = 1.0 / (1.0 + np.exp(-np.clip(sb + np.nan_to_num((Xva - smu) / ssd, nan=0.0) @ sw, -20.0, 20.0)))
                 acc = w_lin * p_lin; tw = w_lin
                 if w_lgb > 0.0:
-                    acc = acc + w_lgb * _fit_lgbm(Xtr, ytr, kind, fast=True).predict_proba(Xva)[:, 1]; tw += w_lgb
+                    acc = acc + w_lgb * _fit_lgbm(Xtr, ytr, kind, fast=True, use_rmse=is_py).predict_proba(Xva)[:, 1]; tw += w_lgb
                 if w_cb > 0.0:
-                    acc = acc + w_cb * _fit_catboost(Xtr, ytr, kind, fast=True).predict_proba(Xva)[:, 1]; tw += w_cb
+                    acc = acc + w_cb * _fit_catboost(Xtr, ytr, kind, fast=True, depth=cb_depth, l2_reg=cb_l2).predict_proba(Xva)[:, 1]; tw += w_cb
                 p_va = acc / max(1e-9, tw)
             else:
-                sw, sb, smu, ssd, _ = _fit_ridge_core(Xtr, ytr, alpha=cfg.ridge_alpha)
+                sw, sb, smu, ssd, _ = _fit_ridge_core(Xtr, ytr, alpha=alpha_use)
                 p_lin = np.maximum(0.0, sb + np.nan_to_num((Xva - smu) / ssd, nan=0.0) @ sw)
                 acc = w_lin * p_lin; tw = w_lin
                 if w_lgb > 0.0:
-                    acc = acc + w_lgb * np.maximum(0.0, _fit_lgbm(Xtr, ytr, kind, fast=True).predict(Xva)); tw += w_lgb
+                    acc = acc + w_lgb * np.maximum(0.0, _fit_lgbm(Xtr, ytr, kind, fast=True, use_rmse=is_py).predict(Xva)); tw += w_lgb
                 if w_cb > 0.0:
-                    acc = acc + w_cb * np.maximum(0.0, _fit_catboost(Xtr, ytr, kind, fast=True).predict(Xva)); tw += w_cb
+                    acc = acc + w_cb * np.maximum(0.0, _fit_catboost(Xtr, ytr, kind, fast=True, depth=cb_depth, l2_reg=cb_l2).predict(Xva)); tw += w_cb
                 p_va = np.maximum(0.0, acc / max(1e-9, tw))
             oof_y_list.append(yva)
             oof_p_list.append(p_va)
