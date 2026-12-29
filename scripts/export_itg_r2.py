@@ -94,7 +94,7 @@ def build_itg_r2_parquets(
         ]
         xr_c = _downcast_for_browser(xr[keep_xr].sort_values("xrapm_pts_per_game", ascending=False))
         p = out_dir / "nfl_xrapm_ratings.parquet"
-        xr_c.to_parquet(p, index=False, compression="zstd")
+        xr_c.to_parquet(p, index=False, compression="snappy")
         summary[p.name] = {"rows": len(xr_c), "kb": round(p.stat().st_size / 1024.0, 1)}
 
     # 2) Unified All-Position EB Skill Leaderboards (ALL 11 player skill tables -> 1 tidy table!)
@@ -141,7 +141,7 @@ def build_itg_r2_parquets(
             pd.concat(skill_frames, ignore_index=True).sort_values(["category", "pts_per_game"], ascending=[True, False])
         )
         p = out_dir / "nfl_skill_players.parquet"
-        sk_all.to_parquet(p, index=False, compression="zstd")
+        sk_all.to_parquet(p, index=False, compression="snappy")
         summary[p.name] = {"rows": len(sk_all), "kb": round(p.stat().st_size / 1024.0, 1)}
 
     # 3) Unified Head Coaches + OCs + DCs (22-player controlled xRAPM)
@@ -187,7 +187,7 @@ def build_itg_r2_parquets(
             pd.concat(c_frames, ignore_index=True).sort_values(["role", "total_pts_per_game"], ascending=[True, False])
         )
         p = out_dir / "nfl_coaches_ratings.parquet"
-        co_all.to_parquet(p, index=False, compression="zstd")
+        co_all.to_parquet(p, index=False, compression="snappy")
         summary[p.name] = {"rows": len(co_all), "kb": round(p.stat().st_size / 1024.0, 1)}
 
     # 4) Referee EB Profiles
@@ -195,7 +195,7 @@ def build_itg_r2_parquets(
     if not rf.empty:
         rf_c = _downcast_for_browser(rf.sort_values("ref_pen_yds_delta", ascending=False))
         p = out_dir / "nfl_referees_ratings.parquet"
-        rf_c.to_parquet(p, index=False, compression="zstd")
+        rf_c.to_parquet(p, index=False, compression="snappy")
         summary[p.name] = {"rows": len(rf_c), "kb": round(p.stat().st_size / 1024.0, 1)}
 
     # 5) Upcoming NFL Matches (Match v6 + Open-Meteo Forecast Parity)
@@ -231,7 +231,7 @@ def build_itg_r2_parquets(
                 })
             um_df = _downcast_for_browser(pd.DataFrame(rows_m))
             p = out_dir / "nfl_upcoming_matches.parquet"
-            um_df.to_parquet(p, index=False, compression="zstd")
+            um_df.to_parquet(p, index=False, compression="snappy")
             summary[p.name] = {"rows": len(um_df), "kb": round(p.stat().st_size / 1024.0, 1)}
 
     return summary
