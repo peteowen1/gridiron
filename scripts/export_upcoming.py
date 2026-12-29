@@ -26,15 +26,19 @@ from gridiron_py import (
     NFL_CACHE_DIR,
     NFLPropConfig,
     _build_causal_state_and_features,
+    append_nfl_shadow_slate_log,
     build_causal_ridge_team_ratings,
     build_expanding_match_script,
     build_nfl_match_features,
     build_upcoming_player_features,
+    estimate_nfl_p_play,
+    fetch_espn_nfl_scoreboard_and_inactives,
     fetch_openmeteo_kickoff_forecast,
     fit_nfl_match_model,
     fit_nfl_player_prop_models,
     is_stadium_enclosed,
     predict_upcoming_props,
+    sync_nfl_historical_forecast_weather,
 )
 
 
@@ -47,6 +51,8 @@ def export_upcoming_nfl(
     *,
     cache_dir: pathlib.Path = NFL_CACHE_DIR,
     live_weather: bool = False,
+    live_espn: bool = True,
+    write_shadow_log: bool = True,
     max_days_ahead: int = 14,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
@@ -62,12 +68,19 @@ def export_upcoming_nfl(
     ngs_re = _opt_parquet(cache_dir, "ngs_receiving.parquet")
     dcharts = _opt_parquet(cache_dir, "nfl_depth_charts_all.parquet")
     xrapm_asof = _opt_parquet(cache_dir, "nfl_xrapm_by_season_asof.parquet")
+    fc_wx = _opt_parquet(cache_dir, "nfl_historical_forecast_weather.parquet")
+    if fc_wx is None and live_weather:
+        fc_wx = sync_nfl_historical_forecast_weather(games, cache_dir=cache_dir)
 
-    # 1) Build match features including upcoming unplayed games (Match v6 with W1-6 Bottom-Up Roster Blend)
+    espn_live = fetch_espn_nfl_scoreboard_and_inactives() if live_espn else {
+        "games": {}, "inactives_by_team": {}, "injuries_by_team": {}
+    }
+
+    # 1) Build match features including upcoming unplayed games (Match v6 + Open-Meteo Forecast Parity)
     mdf_all = build_nfl_match_features(
         games, player_week=pw, pbp_team_game=pbp_t,
         injuries=injs, snap_counts=snaps, xrapm_asof=xrapm_asof,
-        depth_charts=dcharts, min_season=2018, include_upcoming=True,
+        depth_charts=dcharts, forecast_weather=fc_wx, min_season=2018, include_upcoming=True,
     )
     comp = mdf_all[mdf_all["actual_margin"].notna()].copy()
     max_season = int(comp["season"].max())
@@ -121,6 +134,7 @@ def export_upcoming_nfl(
                 "temp_f": None,
                 "source": "dome_fixed" if r.is_dome > 0.5 else "nflverse_default",
             }
+            espn_g = espn_live["games"].get((str(r.away_team), str(r.home_team)), {})
             match_records.append({
                 "game_id": gid,
                 "season": int(r.season),
@@ -131,6 +145,8 @@ def export_upcoming_nfl(
                 "home_team": str(r.home_team),
                 "away_team": str(r.away_team),
                 "market_free": True,
+                "minutes_to_kickoff": espn_g.get("minutes_to_kickoff"),
+                "inactives_confirmed": bool(espn_g.get("inactives_confirmed", False)),
                 "pred_margin": round(pmgn, 2),
                 "margin_sigma": round(msd, 2),
                 "pred_total": round(ptot, 2),
@@ -175,17 +191,48 @@ def export_upcoming_nfl(
     )
     prop_records = predict_upcoming_props(prop_models, up_pfeat)
 
+    # Enrich upcoming player props with empirical Wed/Thu/Fri p_play + ESPN T-90m official inactives
+    inj_lookup: dict[tuple[int, int, str], tuple[str, str]] = {}
+    if injs is not None and not injs.empty and "gsis_id" in injs.columns:
+        for ir in injs[injs["season"] >= max_season].itertuples(index=False):
+            if pd.notna(ir.gsis_id) and pd.notna(ir.week):
+                inj_lookup[(int(ir.season), int(ir.week), str(ir.gsis_id))] = (
+                    str(getattr(ir, "report_status", "") or ""),
+                    str(getattr(ir, "practice_status", "") or ""),
+                )
+
+    enriched_props: list[dict[str, Any]] = []
+    espn_inact = espn_live.get("inactives_by_team", {})
+    espn_inj = espn_live.get("injuries_by_team", {})
+    for rec in prop_records:
+        tm_u = str(rec["team"]).upper()
+        pn_l = str(rec["player_name"]).strip().lower()
+        rep_st, prac_st = inj_lookup.get((int(rec["season"]), int(rec["week"]), str(rec["player_id"])), ("", ""))
+        espn_st = espn_inj.get(tm_u, {}).get(pn_l, "")
+        if espn_st:
+            rep_st = espn_st
+        is_inact = pn_l in espn_inact.get(tm_u, set())
+        p_play = estimate_nfl_p_play(rep_st, prac_st, is_confirmed_inactive=is_inact)
+        if is_inact or p_play <= 0.02:
+            continue
+        rec["injury_status"] = rep_st.lower() if rep_st else "active"
+        rec["practice_status"] = prac_st or "none"
+        rec["p_play"] = round(p_play, 3)
+        rec["is_confirmed_inactive"] = False
+        enriched_props.append(rec)
+    prop_records = enriched_props
+
     generated_at = pd.Timestamp.now("UTC").isoformat()
     match_payload = {
         "generated_at": generated_at,
-        "model_version": "gridiron_match_v5_xrapm_market_free",
+        "model_version": "gridiron_match_v6_bu_wx_parity_market_free",
         "market_free": True,
         "n_games": len(match_records),
         "games": match_records,
     }
     prop_payload = {
         "generated_at": generated_at,
-        "model_version": "gridiron_props_v2.3_ensemble3_market_free",
+        "model_version": "gridiron_props_v2.4_ensemble3_market_free",
         "market_free": True,
         "n_games": int(up_games_raw["game_id"].nunique()) if not up_games_raw.empty else 0,
         "n_projections": len(prop_records),
@@ -194,15 +241,23 @@ def export_upcoming_nfl(
 
     match_out = cache_dir / "upcoming_nfl_match_predictions.json"
     prop_out = cache_dir / "upcoming_nfl_player_props.json"
-    match_out.write_text(json.dumps(match_payload, indent=2), encoding="utf-8")
-    prop_out.write_text(json.dumps(prop_payload, indent=2), encoding="utf-8")
+    for out_p, pay in ((match_out, match_payload), (prop_out, prop_payload)):
+        tmp = out_p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(pay, indent=2), encoding="utf-8")
+        tmp.replace(out_p)
+
+    shadow_out = cache_dir / "shadow_slate_log.jsonl"
+    if write_shadow_log and (match_records or prop_records):
+        append_nfl_shadow_slate_log(match_payload, prop_payload, shadow_out)
 
     return {
         "match_out": str(match_out),
         "prop_out": str(prop_out),
+        "shadow_log": str(shadow_out) if write_shadow_log else None,
         "n_games": len(match_records),
         "n_prop_projections": len(prop_records),
         "n_live_weather": len(wx_overrides),
+        "n_espn_games": len(espn_live["games"]),
         "elapsed_sec": round(time.perf_counter() - t0, 1),
     }
 
@@ -210,10 +265,17 @@ def export_upcoming_nfl(
 def main() -> None:
     ap = argparse.ArgumentParser(description="Export upcoming NFL match and player-prop projections.")
     ap.add_argument("--live-weather", action="store_true", help="Fetch live Open-Meteo kickoff forecasts for outdoor games.")
+    ap.add_argument("--no-espn", action="store_true", help="Skip live ESPN T-90m inactives & kickoff countdown fetch.")
+    ap.add_argument("--no-shadow-log", action="store_true", help="Do not append to shadow_slate_log.jsonl.")
     ap.add_argument("--cache-dir", type=pathlib.Path, default=NFL_CACHE_DIR)
     args = ap.parse_args()
 
-    res = export_upcoming_nfl(cache_dir=args.cache_dir, live_weather=args.live_weather)
+    res = export_upcoming_nfl(
+        cache_dir=args.cache_dir,
+        live_weather=args.live_weather,
+        live_espn=(not args.no_espn),
+        write_shadow_log=(not args.no_shadow_log),
+    )
     for k, v in res.items():
         print(f"  {k:22s}: {v}")
 

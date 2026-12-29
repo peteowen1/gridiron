@@ -43,6 +43,12 @@ from .ingest import (
     sync_nfl_coordinators,
     sync_nflverse_data,
 )
+from .live import (
+    EMPIRICAL_NFL_P_PLAY,
+    append_nfl_shadow_slate_log,
+    estimate_nfl_p_play,
+    fetch_espn_nfl_scoreboard_and_inactives,
+)
 from .match_model import (
     BU_MARGIN_FEATS,
     MARGIN_FEATS,
@@ -55,6 +61,7 @@ from .match_model import (
     fit_nfl_match_model,
 )
 from .player_props import (
+    ANYTIME_TD_COLS,
     FEATURE_COLS,
     LinearHead,
     NFLPropConfig,
@@ -62,6 +69,7 @@ from .player_props import (
     PASS_YARDS_COLS,
     PROP_SPECS,
     PropHead,
+    REC_YARDS_COLS,
     RUSH_EXTRA_COLS,
     _build_causal_state_and_features,
     build_causal_nfl_player_features,
@@ -94,6 +102,8 @@ from .weather import (
     NFLVenue,
     fetch_openmeteo_kickoff_forecast,
     is_stadium_enclosed,
+    simulate_forecast_parity_weather,
+    sync_nfl_historical_forecast_weather,
     travel_context,
 )
 from .wpa import (
@@ -117,7 +127,9 @@ from .xrapm import (
 )
 
 __all__ = [
+    "ANYTIME_TD_COLS",
     "DEFAULT_SEASONS",
+    "EMPIRICAL_NFL_P_PLAY",
     "BU_MARGIN_FEATS",
     "DualTrackEPVModel",
     "DualTrackWPModel",
@@ -137,6 +149,7 @@ __all__ = [
     "NFL_CACHE_DIR",
     "NFL_VENUES",
     "PASS_YARDS_COLS",
+    "REC_YARDS_COLS",
     "POS_LAMBDA_MAP",
     "PROP_SPECS",
     "PropHead",
@@ -155,6 +168,7 @@ __all__ = [
     "add_wpa_vars",
     "alt_line_ladder",
     "american_to_decimal",
+    "append_nfl_shadow_slate_log",
     "betting_edge_ladder",
     "binary_logloss",
     "build_causal_nfl_player_features",
@@ -171,6 +185,7 @@ __all__ = [
     "devig_power_pair",
     "distill_pbp_aggregates",
     "estimate_eb_k_prior",
+    "estimate_nfl_p_play",
     "evaluate_and_rate_coaches_and_refs",
     "evaluate_and_rate_coverage",
     "evaluate_epv_oos",
@@ -182,6 +197,7 @@ __all__ = [
     "evaluate_nfl_match_oos",
     "evaluate_nfl_player_props_oos",
     "evaluate_wp_oos",
+    "fetch_espn_nfl_scoreboard_and_inactives",
     "fetch_openmeteo_kickoff_forecast",
     "fit_dual_track_epv_model",
     "fit_dual_track_wp_model",
@@ -194,6 +210,8 @@ __all__ = [
     "gamma_over_prob",
     "gh_integrated_win_prob",
     "is_stadium_enclosed",
+    "simulate_forecast_parity_weather",
+    "sync_nfl_historical_forecast_weather",
     "load_participation_tables",
     "load_pbp_for_epv_wpa",
     "load_pbp_for_skill_models",

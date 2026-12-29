@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import pathlib
 from typing import Any
 
 import numpy as np
@@ -166,3 +167,155 @@ def fetch_openmeteo_kickoff_forecast(
         }
     except Exception:
         return None
+
+
+def simulate_forecast_parity_weather(
+    temp_f: np.ndarray,
+    wind_mph: np.ndarray,
+    *,
+    lead_days: float = 1.5,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Match ``sportweather::sw_simulate_forecast_parity()`` decay for pre-2021 archive games."""
+    rng = np.random.default_rng(seed)
+    k_wind = math.exp(-0.12 * lead_days)
+    k_temp = math.exp(-0.07 * lead_days)
+    w = np.asarray(wind_mph, dtype=np.float64)
+    t = np.asarray(temp_f, dtype=np.float64)
+    mu_w = float(np.nanmean(w)) if np.any(np.isfinite(w)) else 8.0
+    mu_t = float(np.nanmean(t)) if np.any(np.isfinite(t)) else 58.0
+    # 2.2 km/h ~= 1.37 mph, 0.9 C ~= 1.62 F
+    w_fc = np.where(
+        np.isfinite(w),
+        np.maximum(0.0, k_wind * w + (1.0 - k_wind) * mu_w + rng.normal(0.0, 1.37 * math.sqrt(lead_days), len(w))),
+        np.nan,
+    )
+    t_fc = np.where(
+        np.isfinite(t),
+        k_temp * t + (1.0 - k_temp) * mu_t + rng.normal(0.0, 1.62 * math.sqrt(lead_days), len(t)),
+        np.nan,
+    )
+    return t_fc, w_fc
+
+
+def sync_nfl_historical_forecast_weather(
+    games: pd.DataFrame,
+    cache_dir: str | pathlib.Path = r"C:\dev\local_odds_cache\nfl",
+    *,
+    force: bool = False,
+    timeout: int = 25,
+) -> pd.DataFrame:
+    """Fetch and cache Open-Meteo ``historical_forecast`` kickoff weather for NFL games (2021+).
+
+    Queries ``historical-forecast-api.open-meteo.com/v1/forecast`` once per unique home stadium
+    across its 2021+ game window (~25 HTTP calls total) and caches per-game kickoff + 2h mean
+    ``fc_temp_f``, ``fc_wind_mph``, and ``fc_precip_mm`` to ``nfl_historical_forecast_weather.parquet``.
+    Dome/closed games receive fixed indoor values (70 F, 0 mph, 0 mm).
+    """
+    cache_path = pathlib.Path(cache_dir) / "nfl_historical_forecast_weather.parquet"
+    g = games[pd.to_numeric(games["season"], errors="coerce") >= 2021].copy()
+    g["gameday_dt"] = pd.to_datetime(g["gameday"], errors="coerce")
+    g = g[g["gameday_dt"].notna()].copy()
+    today_cap = pd.Timestamp.now().normalize() - pd.Timedelta(days=1)
+
+    existing = pd.read_parquet(cache_path) if (cache_path.exists() and not force) else pd.DataFrame(
+        columns=["game_id", "fc_temp_f", "fc_wind_mph", "fc_precip_mm", "fc_source"]
+    )
+    have_ids = set(existing["game_id"].astype(str)) if not existing.empty else set()
+    need_past = g[g["gameday_dt"] <= today_cap].copy()
+    missing = need_past[~need_past["game_id"].astype(str).isin(have_ids)].copy()
+    if missing.empty and not existing.empty:
+        return existing
+
+    rows: list[dict[str, Any]] = []
+    # Handle dome / closed games immediately without network calls
+    open_rows = []
+    for r in missing.itertuples(index=False):
+        ht = str(r.home_team)
+        enclosed = is_stadium_enclosed(getattr(r, "roof", None), ht)
+        if enclosed:
+            rows.append({
+                "game_id": str(r.game_id),
+                "fc_temp_f": 70.0,
+                "fc_wind_mph": 0.0,
+                "fc_precip_mm": 0.0,
+                "fc_source": "dome_fixed",
+            })
+        elif ht in NFL_VENUES:
+            open_rows.append(r)
+
+    if open_rows:
+        import time
+        odf = pd.DataFrame(open_rows)
+        # Group by stadium coordinates to share NYG/NYJ (MetLife) and LA/LAC (SoFi)
+        odf["lat_r"] = odf["home_team"].map(lambda t: round(NFL_VENUES[str(t)].lat, 4))
+        odf["lon_r"] = odf["home_team"].map(lambda t: round(NFL_VENUES[str(t)].lon, 4))
+        url = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+        for (lat_r, lon_r), grp in odf.groupby(["lat_r", "lon_r"]):
+            s_min = max(pd.Timestamp("2021-09-01"), grp["gameday_dt"].min() - pd.Timedelta(days=1))
+            s_max = min(today_cap, grp["gameday_dt"].max() + pd.Timedelta(days=1))
+            resp = None
+            for attempt in range(3):
+                try:
+                    resp = requests.get(
+                        url,
+                        params={
+                            "latitude": lat_r,
+                            "longitude": lon_r,
+                            "hourly": "temperature_2m,wind_speed_10m,precipitation",
+                            "temperature_unit": "fahrenheit",
+                            "wind_speed_unit": "mph",
+                            "timezone": "UTC",
+                            "start_date": s_min.strftime("%Y-%m-%d"),
+                            "end_date": s_max.strftime("%Y-%m-%d"),
+                        },
+                        timeout=timeout,
+                    )
+                    if resp.status_code == 200:
+                        break
+                    time.sleep(1.0 * (attempt + 1))
+                except Exception:
+                    time.sleep(1.0 * (attempt + 1))
+            if resp is None or resp.status_code != 200:
+                continue
+            time.sleep(0.15)
+            hourly = resp.json().get("hourly", {})
+            ts = hourly.get("time", [])
+            temps = hourly.get("temperature_2m", [])
+            winds = hourly.get("wind_speed_10m", [])
+            precs = hourly.get("precipitation", [])
+            t_idx = {t_str: i for i, t_str in enumerate(ts)}
+
+            for r in grp.itertuples(index=False):
+                gt = str(getattr(r, "gametime", "13:00") or "13:00")
+                try:
+                    hour_et = int(gt.split(":")[0])
+                except Exception:
+                    hour_et = 13
+                dt_utc = r.gameday_dt + pd.Timedelta(hours=hour_et + 5)
+                key = dt_utc.strftime("%Y-%m-%dT%H:00")
+                idx = t_idx.get(key)
+                if idx is None:
+                    continue
+                hi = min(len(temps), idx + 3)
+                t_sl = [x for x in temps[idx:hi] if x is not None]
+                w_sl = [x for x in winds[idx:hi] if x is not None]
+                p_sl = [x for x in precs[idx:hi] if x is not None]
+                if not t_sl or not w_sl:
+                    continue
+                rows.append({
+                    "game_id": str(r.game_id),
+                    "fc_temp_f": round(float(np.mean(t_sl)), 1),
+                    "fc_wind_mph": round(float(np.mean(w_sl)), 1),
+                    "fc_precip_mm": round(float(np.sum(p_sl)), 2) if p_sl else 0.0,
+                    "fc_source": "open_meteo_historical_forecast",
+                })
+
+    new_df = pd.DataFrame(rows) if rows else pd.DataFrame(
+        columns=["game_id", "fc_temp_f", "fc_wind_mph", "fc_precip_mm", "fc_source"]
+    )
+    out = pd.concat([existing, new_df], ignore_index=True).drop_duplicates("game_id", keep="last")
+    if not out.empty:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        out.to_parquet(cache_path, index=False)
+    return out
