@@ -234,6 +234,114 @@ def build_itg_r2_parquets(
             um_df.to_parquet(p, index=False, compression="snappy")
             summary[p.name] = {"rows": len(um_df), "kb": round(p.stat().st_size / 1024.0, 1)}
 
+    # 6) Weekly Upcoming Player Props (from upcoming_nfl_player_props.json)
+    up_p_path = cache_dir / "upcoming_nfl_player_props.json"
+    if up_p_path.exists():
+        ppay = json.loads(up_p_path.read_text(encoding="utf-8"))
+        projs = ppay.get("projections") or []
+        if projs:
+            rows_p = [
+                {
+                    "game_id": r["game_id"],
+                    "season": int(r["season"]),
+                    "week": int(r["week"]),
+                    "gameday": r["gameday"],
+                    "team": r["team"],
+                    "opponent_team": r["opponent_team"],
+                    "player_name": r["player_name"],
+                    "position": r["position"],
+                    "prop": r["prop"],
+                    "pred_mean": r.get("pred_mean"),
+                    "pred_sd": r.get("pred_sd"),
+                    "prob_yes": r.get("prob_yes"),
+                    "fair_odds_yes": r.get("fair_odds_yes"),
+                    "p_play": r.get("p_play", 0.96),
+                    "injury_status": r.get("injury_status", "active"),
+                    "script_total": r.get("script_total"),
+                    "outdoor_wind": r.get("outdoor_wind"),
+                }
+                for r in projs
+            ]
+            pr_df = _downcast_for_browser(pd.DataFrame(rows_p))
+            p = out_dir / "props.parquet"
+            pr_df.to_parquet(p, index=False, compression="snappy")
+            summary[p.name] = {"rows": len(pr_df), "kb": round(p.stat().st_size / 1024.0, 1)}
+
+    # 7) Team Roster + Coaching Strength (Active 22-Man xRAPM + HC/OC/DC across all 32 teams)
+    sc = _read_opt(cache_dir, "nfl_snap_counts_all.parquet")
+    if not xr.empty and not sc.empty:
+        team_alias = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
+        sc_c = sc.copy()
+        sc_c["team"] = sc_c["team"].astype(str).replace(team_alias)
+        sc_c["offense_pct"] = pd.to_numeric(sc_c["offense_pct"], errors="coerce").fillna(0.0)
+        sc_c["defense_pct"] = pd.to_numeric(sc_c["defense_pct"], errors="coerce").fillna(0.0)
+        sc_c = sc_c.dropna(subset=["gsis_id", "team"])
+
+        # Trailing 4 games per team for active snap-weighted 22-man roster composition
+        tm_recent_games: dict[str, set[str]] = {}
+        for tm, grp in sc_c.groupby("team"):
+            g_ord = grp[["game_id", "season", "week"]].drop_duplicates("game_id").sort_values(["season", "week"])
+            tm_recent_games[str(tm)] = set(g_ord["game_id"].tail(4).astype(str))
+        sc_rec = sc_c[sc_c.apply(lambda r: str(r["game_id"]) in tm_recent_games.get(str(r["team"]), set()), axis=1)].copy()
+
+        # Index xRAPM by (side, player_id)
+        xr_off_map = dict(zip(xr[xr["side"] == "off"]["player_id"].astype(str), xr[xr["side"] == "off"]["xrapm_pts_per_game"].astype(float)))
+        xr_def_map = dict(zip(xr[xr["side"] == "def"]["player_id"].astype(str), xr[xr["side"] == "def"]["xrapm_pts_per_game"].astype(float)))
+        xr_name_map = dict(zip(xr["player_id"].astype(str), xr["player_name"].astype(str)))
+
+        # Coach lookup per team (latest season from nfl_coordinators_all.parquet)
+        coords = _read_opt(cache_dir, "nfl_coordinators_all.parquet")
+        hc_map = dict(zip(hc["coach_name"].astype(str), hc["hc_total_pts_per_game"].astype(float))) if not hc.empty else {}
+        oc_map = dict(zip(oc["coach_name"].astype(str), oc["oc_pts_per_game"].astype(float))) if not oc.empty else {}
+        dc_map = dict(zip(dc["coach_name"].astype(str), dc["dc_pts_per_game"].astype(float))) if not dc.empty else {}
+        tm_staff: dict[str, tuple[str, str, str]] = {}
+        if not coords.empty:
+            c_lat = coords.sort_values("season").drop_duplicates("team", keep="last")
+            for cr in c_lat.itertuples(index=False):
+                tm_staff[team_alias.get(str(cr.team), str(cr.team))] = (str(cr.hc or ""), str(cr.oc or ""), str(cr.dc or ""))
+
+        tm_rows: list[dict[str, Any]] = []
+        for tm, grp in sc_rec.groupby("team"):
+            n_g = max(1, int(grp["game_id"].nunique()))
+            # Sum player snap share per game across the trailing 4 games
+            agg = grp.groupby(["gsis_id", "position"], as_index=False).agg(
+                off_sh=("offense_pct", lambda s: float(s.sum()) / n_g),
+                def_sh=("defense_pct", lambda s: float(s.sum()) / n_g),
+            )
+            qb_sub = agg[agg["position"].astype(str).str.upper() == "QB"].sort_values("off_sh", ascending=False)
+            qb_name = xr_name_map.get(str(qb_sub.iloc[0]["gsis_id"]), "") if not qb_sub.empty else ""
+            qb_pts = float(sum(float(r.off_sh) * xr_off_map.get(str(r.gsis_id), 0.0) for r in qb_sub.itertuples(index=False)))
+            nonqb_sub = agg[(agg["position"].astype(str).str.upper() != "QB") & (agg["off_sh"] >= 0.15)]
+            off_nonqb_pts = float(sum(float(r.off_sh) * xr_off_map.get(str(r.gsis_id), 0.0) for r in nonqb_sub.itertuples(index=False)))
+            def_sub = agg[agg["def_sh"] >= 0.15]
+            def_pts = float(sum(float(r.def_sh) * xr_def_map.get(str(r.gsis_id), 0.0) for r in def_sub.itertuples(index=False)))
+
+            hc_n, oc_n, dc_n = tm_staff.get(str(tm), ("", "", ""))
+            hc_v = hc_map.get(hc_n, 0.0)
+            oc_v = oc_map.get(oc_n, 0.0) if (oc_n and oc_n.lower() != hc_n.lower()) else 0.0
+            dc_v = dc_map.get(dc_n, 0.0) if (dc_n and dc_n.lower() != hc_n.lower()) else 0.0
+            coach_pts = hc_v + oc_v + dc_v
+
+            tm_rows.append({
+                "team": str(tm),
+                "qb_name": qb_name,
+                "hc_name": hc_n,
+                "oc_name": oc_n or hc_n,
+                "dc_name": dc_n or hc_n,
+                "qb_pts": qb_pts,
+                "off_nonqb_pts": off_nonqb_pts,
+                "def_pts": def_pts,
+                "coach_pts": coach_pts,
+                "roster_pts": qb_pts + off_nonqb_pts + def_pts,
+                "total_pts": qb_pts + off_nonqb_pts + def_pts + coach_pts,
+            })
+
+        if tm_rows:
+            tm_df = _downcast_for_browser(pd.DataFrame(tm_rows).sort_values("total_pts", ascending=False))
+            p = out_dir / "teams.parquet"
+            tm_df.to_parquet(p, index=False, compression="snappy")
+            summary[p.name] = {"rows": len(tm_df), "kb": round(p.stat().st_size / 1024.0, 1)}
+
     return summary
 
 
