@@ -368,6 +368,27 @@ def test_xfg_and_xpunt_skill_rating_physics() -> None:
     k_noise = estimate_eb_k_prior(eb_noise, "pid", "val", min_n=15)
     assert k_sig < k_noise and k_sig < 15.0 and k_noise > 80.0
 
+    # Directional OL gap-weighting physics: sum(weights) == 5.0 and left-end run loads heaviest on LT > LG > C > RG > RT!
+    from gridiron_py.skill_models import _ol_gap_weights, build_position_slot_maps
+    ol_ids = ["OL_LT", "OL_LG", "OL_C", "OL_RG", "OL_RT"]
+    car_slots = {"OL_LT": "LT", "OL_LG": "LG", "OL_C": "C", "OL_RG": "RG", "OL_RT": "RT"}
+    w_left = _ol_gap_weights(ol_ids, 2024, "left", "end", {}, car_slots, alpha=1.2)
+    np.testing.assert_allclose(sum(w_left), 5.0, atol=1e-6)
+    assert w_left[0] > w_left[1] > w_left[2] > w_left[3] > w_left[4]
+    # EDGE vs OFFBALL_LB empirical separation on OLB/LB base positions
+    bio = pd.DataFrame([
+        {"gsis_id": "P_EDGE", "display_name": "Star Edge", "position": "LB"},
+        {"gsis_id": "P_ILB", "display_name": "Star ILB", "position": "LB"},
+        {"gsis_id": "P_CB", "display_name": "Star CB", "position": "CB"},
+    ])
+    pw_s = pd.DataFrame([
+        {"player_id": "P_EDGE", "def_sacks": 18.0, "def_qb_hits": 35.0, "def_tackles_solo": 35.0, "def_pass_defended": 2.0},
+        {"player_id": "P_ILB", "def_sacks": 2.0, "def_qb_hits": 5.0, "def_tackles_solo": 95.0, "def_pass_defended": 10.0},
+        {"player_id": "P_CB", "def_sacks": 0.0, "def_qb_hits": 0.0, "def_tackles_solo": 45.0, "def_pass_defended": 18.0},
+    ])
+    _, _, role_m, _ = build_position_slot_maps(None, bio, pw_s)
+    assert role_m["P_EDGE"] == "EDGE" and role_m["P_ILB"] == "OFFBALL_LB" and role_m["P_CB"] == "CB"
+
 
 def test_real_nflverse_e2e_oos() -> None:
     pw_p = NFL_CACHE_DIR / "nfl_player_week_all.parquet"

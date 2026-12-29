@@ -249,17 +249,25 @@ def build_rich_spm_table(
     return out
 
 
-def load_participation_tables(cache_dir: pathlib.Path, seasons: Sequence[int] | None = None) -> pd.DataFrame:
+def load_participation_tables(
+    cache_dir: pathlib.Path,
+    seasons: Sequence[int] | None = None,
+    extra_cols: Sequence[str] | None = None,
+) -> pd.DataFrame:
     """Load available ``pbp_participation_{yr}.parquet`` files into one compact DataFrame."""
+    import pyarrow.parquet as pq
+
     paths = sorted(cache_dir.glob("pbp_participation_20*.parquet"))
     parts: list[pd.DataFrame] = []
-    cols = ["nflverse_game_id", "play_id", "offense_players", "defense_players", "n_offense", "n_defense"]
+    base_cols = ["nflverse_game_id", "play_id", "offense_players", "defense_players", "n_offense", "n_defense"]
+    req_cols = list(dict.fromkeys(base_cols + (list(extra_cols) if extra_cols else [])))
     for p in paths:
         if seasons is not None:
             yr = int(p.stem.split("_")[-1])
             if yr not in seasons:
                 continue
-        parts.append(pd.read_parquet(p, columns=cols))
+        avail = set(pq.read_schema(p).names)
+        parts.append(pd.read_parquet(p, columns=[c for c in req_cols if c in avail]))
     if not parts:
         return pd.DataFrame(columns=["game_id", "play_id", "offense_players", "defense_players", "n_offense", "n_defense"])
     return pd.concat(parts, ignore_index=True).rename(columns={"nflverse_game_id": "game_id"})
