@@ -33,6 +33,8 @@ from gridiron_py import (
     build_upcoming_player_features,
     compute_player_epv_wpa_credit,
     devig_power_pair,
+    evaluate_and_rate_kickers,
+    evaluate_and_rate_punters,
     evaluate_nfl_match_oos,
     evaluate_nfl_player_props_oos,
     fit_dual_track_epv_model,
@@ -297,6 +299,60 @@ def test_unified_rb_depth_chart_schema_and_causality() -> None:
     assert lk[("2024_05_SF_ARI", "SF")] == {"RB_1": 1, "RB_2": 2}
     assert lk[("2025_01_SF_SEA", "SF")] == {"RB_1": 1, "RB_2": 2}
     assert "RB_LEAK" not in lk[("2025_01_SF_SEA", "SF")]
+
+
+def test_xfg_and_xpunt_skill_rating_physics() -> None:
+    # Synthetic FG + Punt test verifying distance/altitude physics and that perfect kicker/punter rank #1
+    from gridiron_py.skill_models import _enrich_env_columns
+
+    rng = np.random.default_rng(99)
+    rows = []
+    for i in range(180):
+        sea = 2024 if i < 140 else 2025
+        dist = float(rng.integers(24, 58))
+        is_elite = (i % 2 == 0)
+        p_true = 1.0 / (1.0 + np.exp((dist - (54.0 if is_elite else 42.0)) / 6.0))
+        made = "made" if rng.random() < p_true else "missed"
+        rows.append({
+            "game_id": f"{sea}_01_A_B_{i}", "play_id": float(i), "season": sea, "week": 1,
+            "game_date": f"{sea}-10-01", "home_team": "DEN" if i % 3 == 0 else "KC", "away_team": "BUF",
+            "posteam": "KC", "defteam": "BUF", "play_type": "field_goal",
+            "roof": "outdoors", "surface": "grass", "wind": 5.0, "temp": 65.0,
+            "kick_distance": dist, "field_goal_result": made,
+            "kicker_player_id": "K_ELITE" if is_elite else "K_AVG",
+            "kicker_player_name": "Elite Kicker" if is_elite else "Avg Kicker",
+            "score_differential": 0.0, "game_seconds_remaining": 1200.0,
+        })
+    for i in range(180):
+        sea = 2024 if i < 140 else 2025
+        yl = float(rng.integers(45, 90))
+        is_elite = (i % 2 == 0)
+        kdist = float(np.clip((52.0 if is_elite else 42.0) + rng.normal(0, 4.0), 25.0, min(72.0, yl - 3.0)))
+        rows.append({
+            "game_id": f"{sea}_01_A_B_P{i}", "play_id": float(i + 500), "season": sea, "week": 1,
+            "game_date": f"{sea}-10-01", "home_team": "KC", "away_team": "BUF",
+            "posteam": "KC", "defteam": "BUF", "play_type": "punt",
+            "roof": "outdoors", "surface": "grass", "wind": 5.0, "temp": 65.0,
+            "yardline_100": yl, "kick_distance": kdist, "return_yards": 3.0,
+            "punt_blocked": 0.0, "touchback": 0.0, "punt_inside_twenty": 1.0 if (yl - kdist) <= 20.0 else 0.0,
+            "punter_player_id": "P_ELITE" if is_elite else "P_AVG",
+            "punter_player_name": "Elite Punter" if is_elite else "Avg Punter",
+        })
+    pbp_s = _enrich_env_columns(pd.DataFrame(rows))
+    fg_m, fg_oos, k_df = evaluate_and_rate_kickers(pbp_s, train_max_season=2024)
+    assert fg_oos["n_kicks"] == 40
+    # 30-yard FG must have higher make probability than 55-yard FG!
+    probe = pbp_s[pbp_s["play_type"] == "field_goal"].iloc[:2].copy()
+    probe["kick_distance"] = [30.0, 55.0]
+    probe["kick_dist_sq"] = (probe["kick_distance"] - 40.0) ** 2
+    probe["is_late_close"] = 0.0
+    p_fg = fg_m.predict_prob(probe)
+    assert p_fg[0] > p_fg[1]
+    assert k_df.iloc[0]["player_id"] == "K_ELITE"
+
+    _, pu_oos, p_df = evaluate_and_rate_punters(pbp_s, train_max_season=2024)
+    assert pu_oos["n_punts"] == 40
+    assert p_df.iloc[0]["player_id"] == "P_ELITE"
 
 
 def test_real_nflverse_e2e_oos() -> None:

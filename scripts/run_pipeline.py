@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from gridiron_py import distill_pbp_aggregates, sync_nflverse_data
 import benchmark_oos
 import build_epv_wpa_xrapm
+import build_skill_ratings
 import export_upcoming
 
 
@@ -30,12 +31,13 @@ def main() -> None:
     ap.add_argument("--sync", action="store_true", help="Download latest nflverse-data parquets and distill PBP.")
     ap.add_argument("--force-sync", action="store_true", help="Force re-download of cached parquets.")
     ap.add_argument("--xrapm", action="store_true", help="Build Dual-Track EPV/WPA, player credit, and 22-man xRAPM.")
+    ap.add_argument("--skills", action="store_true", help="Build xFG, xPunt, xComp/xYAC, xRY, and xDisrupt player skill ratings.")
     ap.add_argument("--benchmark", action="store_true", help="Run full OOS confirmation scorecard.")
     ap.add_argument("--export", action="store_true", help="Export upcoming NFL match & player props JSONs.")
     ap.add_argument("--live-weather", action="store_true", help="Fetch live Open-Meteo kickoff weather forecasts.")
     args = ap.parse_args()
 
-    if not (args.sync or args.xrapm or args.benchmark or args.export):
+    if not (args.sync or args.xrapm or args.skills or args.benchmark or args.export):
         args.export = True
 
     if args.sync:
@@ -45,8 +47,12 @@ def main() -> None:
         print(f"      Distilled -> {tg_p.name}, {pg_p.name}")
 
     if args.xrapm:
-        print("[2/4] Building Dual-Track EPV/WPA, player credit, and 22-man xRAPM...")
+        print("[2/5] Building Dual-Track EPV/WPA, player credit, and 22-man xRAPM...")
         build_epv_wpa_xrapm.main()
+
+    if args.skills:
+        print("[3/5] Building xFG, xPunt, xComp/xYAC, xRY, and xDisrupt position skill ratings...")
+        build_skill_ratings.build_all_skill_ratings()
 
     if args.benchmark:
         print("[3/4] Running locked 2025-2026 OOS & multi-cut diagnostic scorecard...")
