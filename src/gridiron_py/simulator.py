@@ -11,6 +11,7 @@ Conference Championship -> neutral-site Super Bowl) with exact probability invar
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -466,3 +467,183 @@ def simulate_nfl_season_and_playoffs(
         })
 
     return pd.DataFrame(out_rows).sort_values(["win_sb_pct", "win_conf_pct", "exp_wins"], ascending=False).reset_index(drop=True)
+
+
+def build_causal_season_team_ratings(
+    games: pd.DataFrame,
+    mdf_all: pd.DataFrame,
+    ridge_ratings: pd.DataFrame,
+    match_model: Any,
+    *,
+    target_season: int,
+    asof_week: int | None = None,
+    player_week: pd.DataFrame | None = None,
+    bu_w_max: float = 0.40,
+    bu_w_mid: float = 5.0,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Build strictly causal Match-v7 neutral team ratings & epistemic SDs for any season stage.
+
+    Unifies Preseason (Week 1), Early Season (Weeks 1-6), Mid/Late Season, and Playoff entry:
+      1. Top-Down neutral core: ``ridge_mgn_pure_slow + epa_net_slow + epa_net_fast + qb_epa``
+         weighted by the fitted Match v7 coefficients (``mgn_coef / mgn_sd``).
+      2. Starting-QB hygiene:
+         - Preseason / early Weeks 1-2 (< 2 completed starts in ``target_season``): uses each team's
+           actual projected Week ``asof_week`` starting QB (``h_qb_epa``/``a_qb_epa``, including
+           Draft-Capital Cold-Start Prior & depth-chart QB1 fallback — capturing offseason trades/retirements).
+         - In-season Weeks 3+ & Playoffs: uses each team's healthy primary QB in ``target_season``
+           (causal two-horizon EWMA strictly ``<= min(asof_week - 1, 17)``) so a 1-week backup injury
+           start or Week 18 rest game never poisons multi-week / playoff ratings.
+      3. Smooth W1-6 Bottom-Up 22-Man Active Roster ``xRAPM`` Blend: blends Match v7's trained
+         Bottom-Up roster rating (``bu_qb + bu_nonqb + qb_epa``) using the exact Match v6/v7
+         sigmoid ``wb = bu_w_max / (1 + exp((wk - bu_w_mid)))`` for ``wk <= 8`` (and ``0.0``
+         from Week 9 through Playoffs).
+    """
+    from .match_model import BU_MARGIN_FEATS, MARGIN_FEATS
+
+    reg_s = games[(games["season"] == target_season) & (games["game_type"].astype(str).str.upper() == "REG")]
+    if asof_week is None:
+        rem = reg_s[reg_s["home_score"].isna()]
+        wk_cut = int(rem["week"].min()) if not rem.empty else 19
+    else:
+        wk_cut = int(asof_week)
+
+    coef_w = {
+        f: float(match_model.mgn_coef[i] / max(1e-9, match_model.mgn_sd[i]))
+        for i, f in enumerate(MARGIN_FEATS)
+    }
+    has_bu_model = (
+        getattr(match_model, "bu_mgn_coef", None) is not None
+        and getattr(match_model, "bu_mgn_sd", None) is not None
+    )
+    bu_w = (
+        {
+            f: float(match_model.bu_mgn_coef[i] / max(1e-9, match_model.bu_mgn_sd[i]))
+            for i, f in enumerate(BU_MARGIN_FEATS)
+        }
+        if has_bu_model
+        else {}
+    )
+
+    # Merge causal Ridge ratings + Match v7 per-team QB & 22-man Bottom-Up roster columns
+    rr_cols = [
+        "game_id", "h_ridge_mgn_slow", "a_ridge_mgn_slow",
+        "h_ridge_epa_off_slow", "h_ridge_epa_def_slow", "a_ridge_epa_off_slow", "a_ridge_epa_def_slow",
+        "h_ridge_epa_off_fast", "h_ridge_epa_def_fast", "a_ridge_epa_off_fast", "a_ridge_epa_def_fast",
+        "ridge_epistemic_sd",
+    ]
+    gm = games[["game_id", "season", "week", "gameday", "home_team", "away_team"]].merge(
+        ridge_ratings[[c for c in rr_cols if c in ridge_ratings.columns]],
+        on="game_id",
+        how="inner",
+    )
+    m_extra = [c for c in ("h_qb_epa", "a_qb_epa", "h_bu_qb", "a_bu_qb", "h_bu_nonqb", "a_bu_nonqb") if c in mdf_all.columns]
+    if m_extra:
+        gm = gm.merge(mdf_all[["game_id", *m_extra]], on="game_id", how="left")
+    gm["gameday_dt"] = pd.to_datetime(gm["gameday"]).dt.normalize()
+
+    def _side_df(prefix: str, tm_col: str) -> pd.DataFrame:
+        return pd.DataFrame({
+            "gameday_dt": gm["gameday_dt"],
+            "game_id": gm["game_id"],
+            "season": gm["season"],
+            "week": gm["week"],
+            "team": gm[tm_col].astype(str).replace(TEAM_MAP),
+            "r_slow": gm[f"{prefix}_ridge_mgn_slow"],
+            "epa_slow": gm[f"{prefix}_ridge_epa_off_slow"] - gm[f"{prefix}_ridge_epa_def_slow"],
+            "epa_fast": gm[f"{prefix}_ridge_epa_off_fast"] - gm[f"{prefix}_ridge_epa_def_fast"],
+            "ep_sd": gm["ridge_epistemic_sd"],
+            "qb_epa": pd.to_numeric(gm.get(f"{prefix}_qb_epa", 0.0), errors="coerce").fillna(0.0),
+            "bu_qb": pd.to_numeric(gm.get(f"{prefix}_bu_qb", 0.0), errors="coerce").fillna(0.0),
+            "bu_nq": pd.to_numeric(gm.get(f"{prefix}_bu_nonqb", 0.0), errors="coerce").fillna(0.0),
+        })
+
+    t_hist = pd.concat([_side_df("h", "home_team"), _side_df("a", "away_team")], ignore_index=True)
+    t_hist = t_hist.sort_values(["gameday_dt", "game_id"])
+
+    # Strictly causal pre-game snapshot: exclude Week 18 clinched-seed rest outcomes when entering playoffs (wk_cut >= 19)
+    max_pre_wk = min(wk_cut, 18)
+    sub = t_hist[(t_hist["season"] < target_season) | ((t_hist["season"] == target_season) & (t_hist["week"] <= max_pre_wk))]
+    if sub.empty:
+        sub = t_hist
+    latest = sub.groupby("team").tail(1).set_index("team")
+
+    # Healthy season-primary QB EWMA strictly from completed games <= min(wk_cut - 1, 17) (used once wk_cut >= 3)
+    qb_prim_by_tm: dict[str, float] = {}
+    max_comp_wk = min(wk_cut - 1, 17)
+    if wk_cut >= 3 and player_week is not None and not player_week.empty and max_comp_wk >= 1:
+        qpw = player_week[
+            (player_week["position"] == "QB")
+            & (pd.to_numeric(player_week["attempts"], errors="coerce").fillna(0) >= 8)
+            & (
+                (player_week["season"] < target_season)
+                | ((player_week["season"] == target_season) & (player_week["week"] <= max_comp_wk))
+            )
+        ].copy()
+        if not qpw.empty:
+            tm_col = "team" if "team" in qpw.columns else "recent_team"
+            qpw["tm_c"] = qpw[tm_col].astype(str).replace(TEAM_MAP)
+            sacks_s = pd.to_numeric(qpw.get("sacks_suffered", qpw.get("sacks", 0.0)), errors="coerce").fillna(0.0)
+            qpw["epa_db"] = pd.to_numeric(qpw["passing_epa"], errors="coerce").fillna(0.0) / np.maximum(
+                1.0, pd.to_numeric(qpw["attempts"], errors="coerce").fillna(0.0) + sacks_s
+            )
+            qpw = qpw.sort_values(["season", "week"])
+            qb_ewma: dict[str, float] = {}
+            for pid_q, gq in qpw.groupby("player_id"):
+                vals = gq["epa_db"].to_numpy(float)
+                wf = np.power(0.5, np.arange(len(vals) - 1, -1, -1, dtype=float) / 10.0)
+                ws = np.power(0.5, np.arange(len(vals) - 1, -1, -1, dtype=float) / 36.0)
+                ef = float((np.sum(wf * vals) + 4.0 * (-0.09)) / (np.sum(wf) + 4.0))
+                es = float((np.sum(ws * vals) + 6.0 * (-0.09)) / (np.sum(ws) + 6.0))
+                qb_ewma[str(pid_q)] = 0.45 * ef + 0.55 * es
+            cur_q = qpw[qpw["season"] == target_season]
+            for tm_k, gtm in cur_q.groupby("tm_c"):
+                if len(gtm) >= 2:
+                    prim_pid = str(gtm["player_id"].value_counts().index[0])
+                    qb_prim_by_tm[str(tm_k)] = qb_ewma.get(prim_pid, -0.04)
+
+    # Assemble per-team QB EPA (current projected Week 1-2 QB, or healthy season-primary QB in Weeks 3+)
+    qb_eff: dict[str, float] = {}
+    for tm, r in latest.iterrows():
+        tm_k = str(tm)
+        if tm_k in qb_prim_by_tm:
+            qb_eff[tm_k] = qb_prim_by_tm[tm_k]
+        else:
+            qb_eff[tm_k] = float(r["qb_epa"])
+    mean_qb = float(np.mean(list(qb_eff.values()))) if qb_eff else 0.0
+    mean_bu_qb = float(latest["bu_qb"].mean()) if not latest.empty else 0.0
+    mean_bu_nq = float(latest["bu_nq"].mean()) if not latest.empty else 0.0
+
+    # Smooth W1-6 Bottom-Up 22-Man Active Roster sigmoid weight (exact Match v6/v7 schedule; 0.0 from Wk 9+)
+    wb_stage = (
+        float(bu_w_max / (1.0 + math.exp((float(wk_cut) - bu_w_mid) / 1.0)))
+        if (has_bu_model and bu_w_max > 0.0 and wk_cut <= 8)
+        else 0.0
+    )
+
+    ratings_out: dict[str, float] = {}
+    sd_out: dict[str, float] = {}
+    for tm, r in latest.iterrows():
+        tm_k = str(tm)
+        qb_rel = qb_eff.get(tm_k, mean_qb) - mean_qb
+        r_td = float(
+            coef_w.get("ridge_mgn_pure_slow", 0.0) * float(r["r_slow"])
+            + coef_w.get("epa_net_slow", 0.0) * float(r["epa_slow"])
+            + coef_w.get("epa_net_fast", 0.0) * float(r["epa_fast"])
+            + coef_w.get("qb_epa_diff", 0.0) * qb_rel
+        )
+        has_bu_tm = (abs(float(r["bu_qb"])) > 1e-9) or (abs(float(r["bu_nq"])) > 1e-9)
+        if wb_stage > 0.0 and has_bu_tm:
+            r_bu = float(
+                bu_w.get("bu_qb_diff", 0.0) * (float(r["bu_qb"]) - mean_bu_qb)
+                + bu_w.get("bu_nonqb_diff", 0.0) * (float(r["bu_nq"]) - mean_bu_nq)
+                + bu_w.get("qb_epa_diff", 0.0) * qb_rel
+            )
+            ratings_out[tm_k] = (1.0 - wb_stage) * r_td + wb_stage * r_bu
+        else:
+            ratings_out[tm_k] = r_td
+        sd_out[tm_k] = float(np.clip(float(r["ep_sd"]) / np.sqrt(2.0), 0.9, 3.2)) if pd.notna(r["ep_sd"]) else 1.6
+
+    if ratings_out:
+        mu_r = float(np.mean(list(ratings_out.values())))
+        ratings_out = {k: v - mu_r for k, v in ratings_out.items()}
+    return ratings_out, sd_out

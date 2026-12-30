@@ -34,7 +34,11 @@ from gridiron_py.scheme_and_penalties import (
     evaluate_and_rate_qb_vs_ol_sacks,
     evaluate_and_rate_scheme_and_routes,
 )
-from gridiron_py.simulator import NFL_DIVISIONS, simulate_nfl_season_and_playoffs
+from gridiron_py.simulator import (
+    NFL_DIVISIONS,
+    build_causal_season_team_ratings,
+    simulate_nfl_season_and_playoffs,
+)
 
 CACHE = pathlib.Path(r"C:\dev\local_odds_cache\nfl")
 
@@ -98,79 +102,16 @@ def build_season_futures(*, cache_dir: pathlib.Path = CACHE, n_sims: int = 10_00
     )
     comp_m = mdf_all[mdf_all["actual_margin"].notna()]
     mm_v7 = fit_nfl_match_model(mdf_all, train_min_season=2018, train_max_season=int(comp_m["season"].max()))
-    coef_w = {f: float(mm_v7.mgn_coef[i] / max(1e-9, mm_v7.mgn_sd[i])) for i, f in enumerate(MARGIN_FEATS)}
-
     rr = build_causal_ridge_team_ratings(games, pbp_team_game=pbp_t, min_season=2018)
-    team_map = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
-    gm_rr = games[["game_id", "season", "week", "gameday", "home_team", "away_team", "home_qb_id", "away_qb_id"]].merge(
-        rr[[
-            "game_id", "h_ridge_mgn_slow", "a_ridge_mgn_slow",
-            "h_ridge_epa_off_slow", "h_ridge_epa_def_slow", "a_ridge_epa_off_slow", "a_ridge_epa_def_slow",
-            "h_ridge_epa_off_fast", "h_ridge_epa_def_fast", "a_ridge_epa_off_fast", "a_ridge_epa_def_fast",
-            "ridge_epistemic_sd",
-        ]],
-        on="game_id", how="inner",
-    )
-    gm_rr["gameday_dt"] = pd.to_datetime(gm_rr["gameday"]).dt.normalize()
-    h_rows = pd.DataFrame({
-        "gameday_dt": gm_rr["gameday_dt"], "game_id": gm_rr["game_id"], "season": gm_rr["season"], "week": gm_rr["week"],
-        "team": gm_rr["home_team"].astype(str).replace(team_map),
-        "r_slow": gm_rr["h_ridge_mgn_slow"],
-        "epa_slow": gm_rr["h_ridge_epa_off_slow"] - gm_rr["h_ridge_epa_def_slow"],
-        "epa_fast": gm_rr["h_ridge_epa_off_fast"] - gm_rr["h_ridge_epa_def_fast"],
-        "ep_sd": gm_rr["ridge_epistemic_sd"],
-    })
-    a_rows = pd.DataFrame({
-        "gameday_dt": gm_rr["gameday_dt"], "game_id": gm_rr["game_id"], "season": gm_rr["season"], "week": gm_rr["week"],
-        "team": gm_rr["away_team"].astype(str).replace(team_map),
-        "r_slow": gm_rr["a_ridge_mgn_slow"],
-        "epa_slow": gm_rr["a_ridge_epa_off_slow"] - gm_rr["a_ridge_epa_def_slow"],
-        "epa_fast": gm_rr["a_ridge_epa_off_fast"] - gm_rr["a_ridge_epa_def_fast"],
-        "ep_sd": gm_rr["ridge_epistemic_sd"],
-    })
-    t_hist = pd.concat([h_rows, a_rows], ignore_index=True).sort_values(["gameday_dt", "game_id"])
 
     target_season = int(games[games["game_type"] == "REG"]["season"].max())
-    qb_epa_by_tm: dict[str, float] = {}
-    if pw is not None and not pw.empty:
-        qpw = pw[(pw["position"] == "QB") & (pd.to_numeric(pw["attempts"], errors="coerce").fillna(0) >= 8)].copy()
-        qpw["tm_c"] = qpw["team"].astype(str).replace(team_map) if "team" in qpw.columns else qpw["recent_team"].astype(str).replace(team_map)
-        qpw["epa_db"] = pd.to_numeric(qpw["passing_epa"], errors="coerce").fillna(0.0) / np.maximum(
-            1.0, pd.to_numeric(qpw["attempts"], errors="coerce").fillna(0.0) + pd.to_numeric(qpw.get("sacks_suffered", qpw.get("sacks", 0.0)), errors="coerce").fillna(0.0)
-        )
-        qpw = qpw.sort_values(["season", "week"])
-        qb_ewma: dict[str, float] = {}
-        for pid_q, gq in qpw.groupby("player_id"):
-            vals = gq["epa_db"].to_numpy(float)
-            wf = np.power(0.5, np.arange(len(vals) - 1, -1, -1, dtype=float) / 10.0)
-            ws = np.power(0.5, np.arange(len(vals) - 1, -1, -1, dtype=float) / 36.0)
-            ef = float((np.sum(wf * vals) + 4.0 * (-0.09)) / (np.sum(wf) + 4.0))
-            es = float((np.sum(ws * vals) + 6.0 * (-0.09)) / (np.sum(ws) + 6.0))
-            qb_ewma[str(pid_q)] = 0.45 * ef + 0.55 * es
-        cur_q = qpw[qpw["season"] == target_season]
-        for tm_k, gtm in cur_q.groupby("tm_c"):
-            prim_pid = str(gtm["player_id"].value_counts().index[0])
-            qb_epa_by_tm[str(tm_k)] = qb_ewma.get(prim_pid, -0.04)
-
-    mean_qb_epa = float(np.mean(list(qb_epa_by_tm.values()))) if qb_epa_by_tm else 0.0
-    latest_t: dict[str, float] = {}
-    latest_sd: dict[str, float] = {}
-    t_hist_po = t_hist[(t_hist["season"] < target_season) | (t_hist["week"] <= 17)]
-    if t_hist_po.empty:
-        t_hist_po = t_hist
-    for _, r in t_hist_po.groupby("team").tail(1).iterrows():
-        tm_k = str(r["team"])
-        qb_rel = qb_epa_by_tm.get(tm_k, mean_qb_epa) - mean_qb_epa
-        latest_t[tm_k] = float(
-            coef_w.get("ridge_mgn_pure_slow", 0.0) * float(r["r_slow"])
-            + coef_w.get("epa_net_slow", 0.0) * float(r["epa_slow"])
-            + coef_w.get("epa_net_fast", 0.0) * float(r["epa_fast"])
-            + coef_w.get("qb_epa_diff", 0.0) * qb_rel
-        )
-        latest_sd[tm_k] = float(np.clip(float(r["ep_sd"]) / np.sqrt(2.0), 0.9, 3.2)) if pd.notna(r["ep_sd"]) else 1.6
-    if latest_t:
-        mu_r = float(np.mean(list(latest_t.values())))
-        latest_t = {k: v - mu_r for k, v in latest_t.items()}
+    latest_t, latest_sd = build_causal_season_team_ratings(
+        games, mdf_all, rr, mm_v7,
+        target_season=target_season,
+        player_week=pw,
+        bu_w_max=0.40,
+        bu_w_mid=5.0,
+    )
 
     reg_s = games[(games["season"] == target_season) & (games["game_type"] == "REG")].copy()
     up_json = cache_dir / "upcoming_nfl_match_predictions.json"

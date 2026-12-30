@@ -474,6 +474,15 @@ def build_nfl_match_features(
                         ]
                         dc_qbs.sort(key=lambda x: x[0])
                         qid = dc_qbs[0][1] if dc_qbs else f"__backup_qb_{tm_c}__"
+                elif not qid:
+                    # Preseason / Week 1 upcoming game before any starts: fall back to active depth-chart QB1
+                    dc_qbs = sorted(
+                        (rk_d, pid_d)
+                        for pid_d, rk_d, pu_d in _get_dc_starters(sea, wk, tm_c, r.gameday_dt)
+                        if pu_d == "QB" and pid_d not in outs
+                    )
+                    if dc_qbs:
+                        qid = dc_qbs[0][1]
                 n_q = len(qb_epa_hist[qid]) if qid else 0
                 if qid and qb_draft_pick:
                     dn = qb_draft_pick.get(qid, 260.0)
@@ -637,6 +646,13 @@ def build_nfl_match_features(
                 "xrapm_qb_diff": h_qxr - a_qxr,
                 "bu_qb_diff": h_bu_qb - a_bu_qb,
                 "bu_nonqb_diff": h_bu_nq - a_bu_nq,
+                # Strictly causal per-team QB & 22-man Bottom-Up roster ratings (used by preseason/in-season simulator)
+                "h_qb_epa": float(h_qepa),
+                "a_qb_epa": float(a_qepa),
+                "h_bu_qb": float(h_bu_qb),
+                "a_bu_qb": float(a_bu_qb),
+                "h_bu_nonqb": float(h_bu_nq),
+                "a_bu_nonqb": float(a_bu_nq),
                 # 11 Symmetric Total features
                 "ridge_total_slow": float(r.ridge_total_slow),
                 "ridge_total_fast": float(r.ridge_total_fast),
