@@ -182,8 +182,11 @@ def _norm_player_key(name: Any) -> str:
     import re
     import unicodedata
 
-    s = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode("ascii")
-    s = re.sub(r"\b(jr|sr|ii|iii|iv|v)\b\.?", "", s.lower())
+    s = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode("ascii").lower()
+    # Collapse apostrophes & periods BEFORE replacing punctuation with spaces so
+    # "D'Andre"=="DAndre", "Ja'Marr"=="JaMarr", "T.J."=="TJ", "A.J."=="AJ", "St. Brown"=="St Brown"
+    s = re.sub(r"['’.]+", "", s)
+    s = re.sub(r"\b(jr|sr|ii|iii|iv|v)\b", "", s)
     return re.sub(r"[^a-z0-9]+", " ", s).strip()
 
 

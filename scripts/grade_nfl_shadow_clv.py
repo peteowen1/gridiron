@@ -57,9 +57,28 @@ _TEAM_NAME_TO_CODE: dict[str, str] = {
 
 
 def _norm_name(s: Any) -> str:
-    s = unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode("ascii")
-    s = re.sub(r"\b(jr|sr|ii|iii|iv)\b\.?", "", s.lower())
+    s = unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode("ascii").lower()
+    # Collapse apostrophes & periods before spacing so "D'Andre"=="DAndre", "T.J."=="TJ", "A.J."=="AJ"
+    s = re.sub(r"['’.]+", "", s)
+    s = re.sub(r"\b(jr|sr|ii|iii|iv|v)\b", "", s)
     return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def _infer_odds_tier(raw_tier: Any, odds: Any, market: Any, selection: Any) -> str:
+    t = str(raw_tier or "").strip().lower()
+    if t in ("main_2way", "near_alt", "longshot_alt"):
+        return t
+    try:
+        o = float(odds)
+    except Exception:
+        o = 2.0
+    if o >= 4.50:
+        return "longshot_alt"
+    mk_l = str(market or "").lower()
+    sel_l = str(selection or "").lower()
+    if "alt " in mk_l or _RE_PLUS_ALT.search(sel_l) or o > 2.60:
+        return "near_alt"
+    return "main_2way"
 
 
 def _infer_side(raw_side: Any, selection: Any, prop: str) -> str:
@@ -125,6 +144,9 @@ def _load_nfl_shadow_quotes() -> pd.DataFrame:
                 "market_odds": rec.get("market_odds") or rec.get("odds"),
                 "market_prob": mprob,
                 "edge_pct": edge_v,
+                "odds_tier": _infer_odds_tier(rec.get("odds_tier"), rec.get("market_odds") or rec.get("odds"), rec.get("market"), sel),
+                "inactives_confirmed": bool(rec.get("inactives_confirmed") or rec.get("lineups_confirmed") or False),
+                "resting_risk": str(rec.get("resting_risk") or "active"),
             })
 
     if OVERNIGHT_BOARD_JSON.exists():
@@ -154,6 +176,9 @@ def _load_nfl_shadow_quotes() -> pd.DataFrame:
                     "market_odds": r.get("market_odds"),
                     "market_prob": (float(r["market_prob_pct"]) / 100.0) if r.get("market_prob_pct") is not None else None,
                     "edge_pct": r.get("edge_pct"),
+                    "odds_tier": _infer_odds_tier(r.get("odds_tier"), r.get("market_odds"), r.get("market"), sel),
+                    "inactives_confirmed": bool(r.get("inactives_confirmed") or False),
+                    "resting_risk": str(r.get("resting_risk") or "active"),
                 })
         except Exception:
             pass
@@ -310,6 +335,9 @@ def grade_nfl_shadow_clv() -> dict[str, Any]:
         "sb_archive_closing_keys": 0,
         "promotion_min_n": PROMOTION_MIN_N,
         "by_prop": {},
+        "by_tier": {},
+        "by_confirmation": {},
+        "by_resting_risk": {},
     }
     if quotes.empty:
         REPORT_JSON.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -459,6 +487,31 @@ def grade_nfl_shadow_clv() -> dict[str, Any]:
             "ready_for_promotion": bool(n_set >= PROMOTION_MIN_N and clv_ok and (flat_roi or 0.0) > 0.0),
         }
 
+    # Stratified CLV & ROI cuts (prevent longshot alt noise & unconfirmed resting games from contaminating main CLV)
+    def _summarize_bucket(grp: pd.DataFrame) -> dict[str, Any]:
+        pos_ev = grp[grp["edge_pct"].fillna(-99) >= 3.0]
+        clv_s = pos_ev["clv_pp"].dropna()
+        set_ev = pos_ev[pos_ev["won"].notna()]
+        flat_roi = None
+        if len(set_ev) > 0:
+            pnl = np.where(set_ev["won"].to_numpy(float) > 0.5, set_ev["market_odds"].to_numpy(float) - 1.0, -1.0)
+            flat_roi = round(float(np.mean(pnl)) * 100.0, 2)
+        return {
+            "unique_quotes": int(len(grp)),
+            "plus_ev_quotes": int(len(pos_ev)),
+            "n_clv_paired": int(len(clv_s)),
+            "mean_clv_pp": round(float(clv_s.mean()), 2) if len(clv_s) else None,
+            "n_settled_ev": int(len(set_ev)),
+            "settled_flat_roi_pct": flat_roi,
+        }
+
+    for tier_k, grp in merged.groupby("odds_tier"):
+        report["by_tier"][str(tier_k)] = _summarize_bucket(grp)
+    for conf_k, grp in merged.groupby("inactives_confirmed"):
+        report["by_confirmation"]["confirmed" if bool(conf_k) else "pre_inactives"] = _summarize_bucket(grp)
+    for rr_k, grp in merged.groupby("resting_risk"):
+        report["by_resting_risk"][str(rr_k)] = _summarize_bucket(grp)
+
     REPORT_JSON.parent.mkdir(parents=True, exist_ok=True)
     REPORT_JSON.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
@@ -475,6 +528,11 @@ def main() -> None:
         clv_s = f"{st['mean_clv_pp']:+.2f}pp (n={st['n_clv_paired']})" if st["mean_clv_pp"] is not None else "awaiting close"
         roi_s = f"{st['settled_flat_roi_pct']:+.2f}% (n={st['n_settled_ev']})" if st["settled_flat_roi_pct"] is not None else f"0/{PROMOTION_MIN_N} settled"
         print(f"  [{prop:18s}] quotes={st['unique_quotes']:4d} | +EV={st['plus_ev_quotes']:3d} | CLV={clv_s:18s} | Settled={roi_s}")
+    if rep.get("by_tier"):
+        print("  --- By Odds Tier ---")
+        for tk, st in sorted(rep["by_tier"].items()):
+            clv_s = f"{st['mean_clv_pp']:+.2f}pp (n={st['n_clv_paired']})" if st["mean_clv_pp"] is not None else "awaiting close"
+            print(f"  [tier:{tk:13s}] quotes={st['unique_quotes']:4d} | +EV={st['plus_ev_quotes']:3d} | CLV={clv_s}")
 
 
 if __name__ == "__main__":

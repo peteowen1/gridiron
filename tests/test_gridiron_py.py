@@ -623,3 +623,23 @@ def test_shadow_clv_alt_line_side_inference() -> None:
     assert mod._infer_side("", "Under 68.5", "receiving_yards") == "under"
     assert mod._infer_side("", "Emmett Johnson", "anytime_td") == "yes"
     assert mod._infer_side("", "Bijan Robinson & Falcons Win", "td_match_double") == "yes"
+    assert mod._infer_odds_tier("", 1.90, "Jalen McMillan - Receiving Yds", "Over 38.5") == "main_2way"
+    assert mod._infer_odds_tier("", 3.50, "Jalen McMillan - Alt Receiving Yds", "Jalen McMillan 25+ Yards") == "near_alt"
+    assert mod._infer_odds_tier("", 7.00, "Jalen McMillan - Alt Receiving Yds", "Jalen McMillan 40+ Yards") == "longshot_alt"
+
+    # Apostrophe, period, and suffix NFKD name normalization parity (live.py + grader)
+    from gridiron_py.live import _norm_player_key
+
+    for raw_a, raw_b in [
+        ("Amon-Ra St. Brown", "Amon-Ra St Brown"),
+        ("D'Andre Swift", "DAndre Swift"),
+        ("De'Von Achane", "DeVon Achane"),
+        ("Ja'Marr Chase", "JaMarr Chase"),
+        ("T.J. Hockenson", "TJ Hockenson"),
+        ("A.J. Brown", "AJ Brown"),
+        ("D.J. Moore", "DJ Moore"),
+        ("Brian Thomas Jr.", "Brian Thomas"),
+        ("Kenneth Walker III", "Kenneth Walker"),
+    ]:
+        assert _norm_player_key(raw_a) == _norm_player_key(raw_b), f"Mismatch: {raw_a} vs {raw_b}"
+        assert mod._norm_name(raw_a) == mod._norm_name(raw_b), f"Grader mismatch: {raw_a} vs {raw_b}"
