@@ -509,3 +509,36 @@ def test_match_v7_draft_capital_prior_and_props_v25_cols() -> None:
     ])
     mdf = build_nfl_match_features(g, players_bio=bio, min_season=2026)
     assert float(mdf["qb_epa_diff"].iloc[0]) > 0.05
+
+
+def test_sgp_copula_positive_negative_correlation_and_symmetry() -> None:
+    from gridiron_py import NFLSGPCopulaModel, SGP_SLOTS
+
+    n = len(SGP_SLOTS)
+    S = np.eye(n)
+    C = np.zeros((n, n))
+    idx = {s: i for i, s in enumerate(SGP_SLOTS)}
+    S[idx["QB_py"], idx["WR1_rcy"]] = S[idx["WR1_rcy"], idx["QB_py"]] = 0.35
+    S[idx["WR1_rcy"], idx["WR1_rec"]] = S[idx["WR1_rec"], idx["WR1_rcy"]] = 0.72
+    S[idx["QB_py"], idx["WR1_rec"]] = S[idx["WR1_rec"], idx["QB_py"]] = 0.28
+    S[idx["QB_py"], idx["RB1_ry"]] = S[idx["RB1_ry"], idx["QB_py"]] = -0.15
+    G = np.block([[S, C], [C.T, S]])
+    cop = NFLSGPCopulaModel(SGP_SLOTS, S, C, G, 0.08, {}, 2024)
+
+    # Positive correlation: joint > independent
+    pos = cop.price_joint_prob([0.50, 0.50], ["QB_py", "WR1_rcy"], ["BUF", "BUF"])
+    assert pos["p_joint"] > pos["p_indep"] + 0.04
+    assert pos["corr_multiplier"] > 1.15
+
+    # Direction flip (QB Over + WR1 Under): negative correlation -> joint < independent
+    opp = cop.price_joint_prob([0.50, 0.50], ["QB_py", "WR1_rcy"], ["BUF", "BUF"], leg_directions=["over", "under"])
+    assert opp["p_joint"] < opp["p_indep"] - 0.04
+    assert abs((pos["p_joint"] + opp["p_joint"]) - 0.50) < 1e-4
+
+    # Negative native correlation (QB Over + RB1 Rush Over): joint < independent
+    neg = cop.price_joint_prob([0.50, 0.50], ["QB_py", "RB1_ry"], ["BUF", "BUF"])
+    assert neg["p_joint"] < neg["p_indep"] - 0.01
+
+    # 3-leg correlated stack (QB_py + WR1_rcy + WR1_rec) must dramatically beat 0.125 indep
+    tri = cop.price_joint_prob([0.50, 0.50, 0.50], ["QB_py", "WR1_rcy", "WR1_rec"], ["BUF", "BUF", "BUF"], n_mc=12_000)
+    assert tri["p_joint"] > 0.20 and tri["corr_multiplier"] > 1.60
