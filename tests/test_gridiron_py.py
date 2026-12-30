@@ -531,6 +531,37 @@ def test_nfl_simulator_exact_h2h_and_sov_tiebreakers() -> None:
     assert float(fut_sov.loc[fut_sov["team"] == "DEN", "win_div_pct"].iloc[0]) == 100.0
     assert float(fut_sov.loc[fut_sov["team"] == "KC", "win_div_pct"].iloc[0]) == 0.0
 
+    # Case 3: build_causal_season_team_ratings applies W1-6 BU roster blend at Week 1 and disables BU at Week 15+!
+    from types import SimpleNamespace
+    from gridiron_py.match_model import BU_MARGIN_FEATS, MARGIN_FEATS
+    from gridiron_py.simulator import build_causal_season_team_ratings
+
+    m_coef = np.zeros(len(MARGIN_FEATS)); m_sd = np.ones(len(MARGIN_FEATS))
+    m_coef[MARGIN_FEATS.index("ridge_mgn_pure_slow")] = 1.0
+    m_coef[MARGIN_FEATS.index("qb_epa_diff")] = 10.0
+    b_coef = np.zeros(len(BU_MARGIN_FEATS)); b_sd = np.ones(len(BU_MARGIN_FEATS))
+    b_coef[BU_MARGIN_FEATS.index("bu_nonqb_diff")] = 1.0
+    b_coef[BU_MARGIN_FEATS.index("qb_epa_diff")] = 10.0
+    fake_mm = SimpleNamespace(mgn_coef=m_coef, mgn_sd=m_sd, bu_mgn_coef=b_coef, bu_mgn_sd=b_sd)
+
+    g_syn = pd.DataFrame([
+        {"game_id": "2026_01_B_A", "season": 2026, "week": 1, "game_type": "REG", "gameday": "2026-09-10", "home_team": "TB", "away_team": "NO", "home_score": np.nan, "away_score": np.nan},
+        {"game_id": "2026_15_B_A", "season": 2026, "week": 15, "game_type": "REG", "gameday": "2026-12-20", "home_team": "TB", "away_team": "NO", "home_score": np.nan, "away_score": np.nan},
+    ])
+    rr_syn = pd.DataFrame([
+        {"game_id": gid, "h_ridge_mgn_slow": 0.0, "a_ridge_mgn_slow": 0.0, "h_ridge_epa_off_slow": 0.0, "h_ridge_epa_def_slow": 0.0, "a_ridge_epa_off_slow": 0.0, "a_ridge_epa_def_slow": 0.0, "h_ridge_epa_off_fast": 0.0, "h_ridge_epa_def_fast": 0.0, "a_ridge_epa_off_fast": 0.0, "a_ridge_epa_def_fast": 0.0, "ridge_epistemic_sd": 2.0}
+        for gid in ("2026_01_B_A", "2026_15_B_A")
+    ])
+    mdf_syn = pd.DataFrame([
+        {"game_id": "2026_01_B_A", "h_qb_epa": 0.15, "a_qb_epa": -0.05, "h_bu_qb": 0.0, "a_bu_qb": 0.0, "h_bu_nonqb": 4.0, "a_bu_nonqb": -4.0},
+        {"game_id": "2026_15_B_A", "h_qb_epa": 0.15, "a_qb_epa": -0.05, "h_bu_qb": 0.0, "a_bu_qb": 0.0, "h_bu_nonqb": 4.0, "a_bu_nonqb": -4.0},
+    ])
+    r_w1, _ = build_causal_season_team_ratings(g_syn, mdf_syn, rr_syn, fake_mm, target_season=2026, asof_week=1)
+    r_w15, _ = build_causal_season_team_ratings(g_syn, mdf_syn, rr_syn, fake_mm, target_season=2026, asof_week=15)
+    # At Week 1, TB gets extra BU roster edge (+4 vs -4 -> +8 * ~0.393 = +3.14 pts) on top of QB (+2.0); at Week 15, BU weight == 0.0!
+    assert (r_w1["TB"] - r_w1["NO"]) > (r_w15["TB"] - r_w15["NO"]) + 2.5
+    assert abs((r_w15["TB"] - r_w15["NO"]) - 2.0) < 1e-6
+
 
 def test_fourth_down_wp_surface_monotonicity() -> None:
     from gridiron_py.fourth_down_and_returns import _approx_wp_from_state

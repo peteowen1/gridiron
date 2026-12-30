@@ -308,17 +308,15 @@ def main() -> None:
         mm = fit_nfl_match_model(mdf_all, train_min_season=2018, train_max_season=s - 1)
         coef_w = {f: float(mm.mgn_coef[i] / max(1e-9, mm.mgn_sd[i])) for i, f in enumerate(MARGIN_FEATS)}
 
-        # Causal OOS Match v7 predictions for season s REG games
+        # Causal OOS Match v7 predictions for season s REG games (strictly scoped to week == wk_cut below!)
         m_s = mdf_all[(mdf_all["season"] == s) & (mdf_all["game_type"].astype(str).str.upper() == "REG")].copy()
         comp_pred = mm.predict_components(m_s)
         pm_map = {
-            str(gid): (float(pm), float(ps))
-            for gid, pm, ps in zip(m_s["game_id"], comp_pred["pred_margin"], comp_pred["margin_sigma"])
+            str(gid): (float(pm), float(ps), int(wk))
+            for gid, pm, ps, wk in zip(m_s["game_id"], comp_pred["pred_margin"], comp_pred["margin_sigma"], m_s["week"])
         }
 
         reg_full = games[(games["season"] == s) & (games["game_type"] == "REG")].copy()
-        reg_full["pred_margin"] = reg_full["game_id"].map(lambda g: pm_map[str(g)][0] if str(g) in pm_map else np.nan)
-        reg_full["margin_sigma"] = reg_full["game_id"].map(lambda g: pm_map[str(g)][1] if str(g) in pm_map else np.nan)
 
         for cp_idx, cp in enumerate(CHECKPOINTS):
             wk_cut = CP_WEEK_CUTOFF[cp]
@@ -326,6 +324,14 @@ def main() -> None:
             # Strictly mask all outcomes for week >= wk_cut!
             mask_future = reg_cp["week"] >= wk_cut
             reg_cp.loc[mask_future, ["home_score", "away_score"]] = np.nan
+            # Strictly causal: attach Match v7 pred_margin ONLY for current upcoming week (week == wk_cut);
+            # later weeks (week > wk_cut) are priced purely from causal checkpoint ratings `r_v10` + HFA!
+            reg_cp["pred_margin"] = reg_cp["game_id"].map(
+                lambda g: pm_map[str(g)][0] if (str(g) in pm_map and pm_map[str(g)][2] == wk_cut) else np.nan
+            )
+            reg_cp["margin_sigma"] = reg_cp["game_id"].map(
+                lambda g: pm_map[str(g)][1] if (str(g) in pm_map and pm_map[str(g)][2] == wk_cut) else np.nan
+            )
 
             r_v10, r_old, sd_map = _causal_ratings_asof(t_hist, pw, coef_w, s, wk_cut)
 

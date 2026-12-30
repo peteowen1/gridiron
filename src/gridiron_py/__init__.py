@@ -98,7 +98,11 @@ from .sgp_copula import (
     SGP_SLOTS,
     fit_and_evaluate_sgp_copula,
 )
-from .simulator import NFL_DIVISIONS, simulate_nfl_season_and_playoffs
+from .simulator import (
+    NFL_DIVISIONS,
+    build_causal_season_team_ratings,
+    simulate_nfl_season_and_playoffs,
+)
 from .skill_models import (
     XFGModel,
     XPassingModels,
@@ -240,6 +244,7 @@ __all__ = [
     "gh_integrated_win_prob",
     "is_stadium_enclosed",
     "simulate_forecast_parity_weather",
+    "build_causal_season_team_ratings",
     "simulate_nfl_season_and_playoffs",
     "sync_nfl_historical_forecast_weather",
     "load_participation_tables",
