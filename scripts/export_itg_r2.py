@@ -136,6 +136,27 @@ def build_itg_r2_parquets(
         })
         skill_frames.append(sub)
 
+    # Append Dynamic Kickoff (xKR) & Punt Returners (xPR) directly into skill-players.parquet (13 position categories!)
+    ret_df = _read_opt(cache_dir, "nfl_returners.parquet")
+    if not ret_df.empty:
+        for role_k, cat_name in (("KR", "Kickoff Returners"), ("PR", "Punt Returners")):
+            sub_r = ret_df[ret_df["role"] == role_k]
+            if not sub_r.empty:
+                skill_frames.append(pd.DataFrame({
+                    "category": cat_name,
+                    "player_id": sub_r["player_id"].astype(str),
+                    "player_name": sub_r["player_name"].astype(str),
+                    "position": role_k,
+                    "last_team": sub_r["last_team"].astype(str),
+                    "last_season": pd.to_numeric(sub_r["last_season"], errors="coerce").fillna(2025).astype("int32"),
+                    "volume_eff": pd.to_numeric(sub_r["returns_eff"], errors="coerce").fillna(0.0),
+                    "pts_per_game": pd.to_numeric(sub_r["ret_pts_per_game"], errors="coerce").fillna(0.0),
+                    "metric_1_label": "Yds OE / Ret",
+                    "metric_1_val": pd.to_numeric(sub_r["ret_yds_oe_per_att"], errors="coerce"),
+                    "metric_2_label": "Avg Ret Yds",
+                    "metric_2_val": pd.to_numeric(sub_r["avg_ret_yds"], errors="coerce"),
+                }))
+
     if skill_frames:
         sk_all = _downcast_for_browser(
             pd.concat(skill_frames, ignore_index=True).sort_values(["category", "pts_per_game"], ascending=[True, False])
@@ -342,6 +363,26 @@ def build_itg_r2_parquets(
             tm_df.to_parquet(p, index=False, compression="snappy")
             summary[p.name] = {"rows": len(tm_df), "kb": round(p.stat().st_size / 1024.0, 1)}
 
+    # 8) Advanced NFL Parquets: 10k-Sim Futures, 4th-Down Bot, DC Scheme DNA, WR Man/Zone, QB Pocket, Penalties
+    adv_exports: list[tuple[str, str, str]] = [
+        ("nfl_season_futures.parquet", "futures.parquet", "win_sb_pct"),
+        ("nfl_coach_fourth_down.parquet", "fourth-down.parquet", "decision_wpa_per_season"),
+        ("nfl_dc_scheme_dna.parquet", "dc-scheme.parquet", "man_pct"),
+        ("nfl_wr_man_zone.parquet", "wr-scheme.parquet", "man_epa_tgt"),
+        ("nfl_qb_coverage_shells.parquet", "qb-scheme.parquet", "epa_vs_blitz"),
+        ("nfl_qb_pocket_sacks.parquet", "qb-pocket.parquet", "qb_pocket_pts_per_game"),
+        ("nfl_player_penalties.parquet", "penalties.parquet", "pen_discipline_pts_per_game"),
+    ]
+    for src_fn, dst_fn, sort_col in adv_exports:
+        adf = _read_opt(cache_dir, src_fn)
+        if not adf.empty:
+            if sort_col in adf.columns:
+                adf = adf.sort_values(sort_col, ascending=False)
+            adf_c = _downcast_for_browser(adf)
+            p = out_dir / dst_fn
+            adf_c.to_parquet(p, index=False, compression="snappy")
+            summary[p.name] = {"rows": len(adf_c), "kb": round(p.stat().st_size / 1024.0, 1)}
+
     return summary
 
 
@@ -359,7 +400,7 @@ def upload_to_r2(out_dir: pathlib.Path, filenames: list[str]) -> dict[str, str]:
             "--cache-control", "public, max-age=300",
             "--remote",
         ]
-        cp = subprocess.run(cmd, capture_output=True, text=True, shell=True)
+        cp = subprocess.run(cmd, capture_output=True, text=True, shell=True, timeout=60)
         results[fn] = "OK" if cp.returncode == 0 else f"ERR ({cp.returncode}): {(cp.stderr or cp.stdout).strip()[:160]}"
     return results
 

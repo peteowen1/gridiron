@@ -265,6 +265,7 @@ def build_nfl_match_features(
     xrapm_asof: pd.DataFrame | None = None,
     depth_charts: pd.DataFrame | None = None,
     forecast_weather: pd.DataFrame | None = None,
+    players_bio: pd.DataFrame | None = None,
     min_season: int = 2018,
     include_upcoming: bool = False,
     config: NFLMatchConfig | None = None,
@@ -437,6 +438,14 @@ def build_nfl_match_features(
         scs["pos_u"] = scs["position"].astype(str).str.upper()
         sc_by_day = {float(d): grp for d, grp in scs.groupby("gameday_ord", sort=True)}
 
+    qb_draft_pick: dict[str, float] = {}
+    if players_bio is not None and not players_bio.empty:
+        id_c = "gsis_id" if "gsis_id" in players_bio.columns else ("player_id" if "player_id" in players_bio.columns else None)
+        dp_c = "draft_pick" if "draft_pick" in players_bio.columns else ("draft_number" if "draft_number" in players_bio.columns else None)
+        if id_c and dp_c:
+            for r_pb in players_bio[[id_c, dp_c]].dropna().itertuples(index=False):
+                qb_draft_pick[str(getattr(r_pb, id_c))] = float(getattr(r_pb, dp_c))
+
     tm_roster: dict[str, dict[str, tuple[float, float, float, str]]] = defaultdict(dict)
 
     rows: list[dict[str, Any]] = []
@@ -454,8 +463,14 @@ def build_nfl_match_features(
                 if not qid and cnt:
                     qid = cnt.most_common(1)[0][0]
                 n_q = len(qb_epa_hist[qid]) if qid else 0
-                ef = _ewma_fast(qb_epa_hist[qid], 10.0, cfg.qb_cold_prior_epa, 4.0) if qid else cfg.qb_cold_prior_epa
-                es = _ewma_fast(qb_epa_hist[qid], 36.0, cfg.qb_cold_prior_epa, 6.0) if qid else cfg.qb_cold_prior_epa
+                if qid and qb_draft_pick:
+                    dn = qb_draft_pick.get(qid, 260.0)
+                    ped_adj = float(0.08 * np.exp(-dn / 35.0) - 0.025)
+                else:
+                    ped_adj = 0.0
+                q_prior = cfg.qb_cold_prior_epa + ped_adj
+                ef = _ewma_fast(qb_epa_hist[qid], 10.0, q_prior, 4.0) if qid else cfg.qb_cold_prior_epa
+                es = _ewma_fast(qb_epa_hist[qid], 36.0, q_prior, 6.0) if qid else cfg.qb_cold_prior_epa
                 eb = 0.45 * ef + 0.55 * es
                 is_bk = 0.0
                 q_drop = 0.0

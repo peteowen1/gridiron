@@ -36,6 +36,10 @@ from .evaluation import (
     normal_crps,
     paired_bootstrap_diff,
 )
+from .fourth_down_and_returns import (
+    evaluate_and_rate_fourth_down_and_2pt,
+    evaluate_and_rate_returns,
+)
 from .ingest import (
     DEFAULT_SEASONS,
     NFL_CACHE_DIR,
@@ -66,9 +70,11 @@ from .player_props import (
     LinearHead,
     NFLPropConfig,
     NFLPropModels,
+    PASS_TDS_COLS,
     PASS_YARDS_COLS,
     PROP_SPECS,
     PropHead,
+    RECEPTIONS_COLS,
     REC_YARDS_COLS,
     RUSH_EXTRA_COLS,
     _build_causal_state_and_features,
@@ -81,6 +87,12 @@ from .player_props import (
     predict_upcoming_props,
 )
 from .ratings import RidgeRatingConfig, build_causal_ridge_team_ratings
+from .scheme_and_penalties import (
+    evaluate_and_rate_penalties,
+    evaluate_and_rate_qb_vs_ol_sacks,
+    evaluate_and_rate_scheme_and_routes,
+)
+from .simulator import NFL_DIVISIONS, simulate_nfl_season_and_playoffs
 from .skill_models import (
     XFGModel,
     XPassingModels,
@@ -147,8 +159,11 @@ __all__ = [
     "NFLVenue",
     "NFLXRAPMConfig",
     "NFL_CACHE_DIR",
+    "NFL_DIVISIONS",
     "NFL_VENUES",
+    "PASS_TDS_COLS",
     "PASS_YARDS_COLS",
+    "RECEPTIONS_COLS",
     "REC_YARDS_COLS",
     "POS_LAMBDA_MAP",
     "PROP_SPECS",
@@ -188,12 +203,17 @@ __all__ = [
     "estimate_nfl_p_play",
     "evaluate_and_rate_coaches_and_refs",
     "evaluate_and_rate_coverage",
+    "evaluate_and_rate_fourth_down_and_2pt",
     "evaluate_epv_oos",
     "evaluate_and_rate_kickers",
     "evaluate_and_rate_pass_pro_rush",
     "evaluate_and_rate_passing",
+    "evaluate_and_rate_penalties",
     "evaluate_and_rate_punters",
+    "evaluate_and_rate_qb_vs_ol_sacks",
+    "evaluate_and_rate_returns",
     "evaluate_and_rate_rushing_and_ol",
+    "evaluate_and_rate_scheme_and_routes",
     "evaluate_nfl_match_oos",
     "evaluate_nfl_player_props_oos",
     "evaluate_wp_oos",
@@ -211,6 +231,7 @@ __all__ = [
     "gh_integrated_win_prob",
     "is_stadium_enclosed",
     "simulate_forecast_parity_weather",
+    "simulate_nfl_season_and_playoffs",
     "sync_nfl_historical_forecast_weather",
     "load_participation_tables",
     "load_pbp_for_epv_wpa",
