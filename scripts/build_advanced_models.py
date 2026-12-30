@@ -154,37 +154,43 @@ def build_all_advanced_models(*, cache_dir: pathlib.Path = CACHE, n_sims: int = 
     rr = build_causal_ridge_team_ratings(games, pbp_team_game=pbp_t, min_season=2018)
     team_map = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
     gm_rr = games[["game_id", "season", "week", "gameday", "home_team", "away_team"]].merge(
-        rr[["game_id", "h_ridge_mgn_slow", "a_ridge_mgn_slow", "h_ridge_mgn_fast", "a_ridge_mgn_fast"]],
+        rr[["game_id", "h_ridge_mgn_slow", "a_ridge_mgn_slow", "h_ridge_mgn_fast", "a_ridge_mgn_fast", "ridge_epistemic_sd"]],
         on="game_id", how="inner",
     )
     gm_rr["gameday_dt"] = pd.to_datetime(gm_rr["gameday"]).dt.normalize()
-    h_rows = gm_rr[["gameday_dt", "game_id", "home_team", "h_ridge_mgn_slow", "h_ridge_mgn_fast"]].rename(
-        columns={"home_team": "team", "h_ridge_mgn_slow": "r_slow", "h_ridge_mgn_fast": "r_fast"}
+    h_rows = gm_rr[["gameday_dt", "game_id", "home_team", "h_ridge_mgn_slow", "h_ridge_mgn_fast", "ridge_epistemic_sd"]].rename(
+        columns={"home_team": "team", "h_ridge_mgn_slow": "r_slow", "h_ridge_mgn_fast": "r_fast", "ridge_epistemic_sd": "ep_sd"}
     )
-    a_rows = gm_rr[["gameday_dt", "game_id", "away_team", "a_ridge_mgn_slow", "a_ridge_mgn_fast"]].rename(
-        columns={"away_team": "team", "a_ridge_mgn_slow": "r_slow", "a_ridge_mgn_fast": "r_fast"}
+    a_rows = gm_rr[["gameday_dt", "game_id", "away_team", "a_ridge_mgn_slow", "a_ridge_mgn_fast", "ridge_epistemic_sd"]].rename(
+        columns={"away_team": "team", "a_ridge_mgn_slow": "r_slow", "a_ridge_mgn_fast": "r_fast", "ridge_epistemic_sd": "ep_sd"}
     )
     t_hist = pd.concat([h_rows, a_rows], ignore_index=True)
     t_hist["team"] = t_hist["team"].astype(str).replace(team_map)
     t_hist = t_hist.sort_values(["gameday_dt", "game_id"])
     latest_t: dict[str, float] = {}
+    latest_sd: dict[str, float] = {}
     for _, r in t_hist.groupby("team").tail(1).iterrows():
-        latest_t[str(r["team"])] = float(0.65 * r["r_slow"] + 0.35 * r["r_fast"])
+        tm_k = str(r["team"])
+        # Weight durable slow rating (80%) over noisy late-season fast form (20%) for Playoff bracket strength
+        latest_t[tm_k] = float(0.80 * r["r_slow"] + 0.20 * r["r_fast"])
+        latest_sd[tm_k] = float(np.clip(float(r["ep_sd"]) / np.sqrt(2.0), 0.9, 3.2)) if pd.notna(r["ep_sd"]) else 1.6
 
     # Pick latest season that has regular-season games in games.parquet (2026)
     target_season = int(games[games["game_type"] == "REG"]["season"].max())
     reg_s = games[(games["season"] == target_season) & (games["game_type"] == "REG")].copy()
-    # Attach live Match Model predictions for any unplayed games
+    # Attach live Match Model predictions for any unplayed games (schema key is "games")
     up_json = cache_dir / "upcoming_nfl_match_predictions.json"
     if up_json.exists():
         up_list = json.loads(up_json.read_text(encoding="utf-8"))
         if isinstance(up_list, dict):
-            up_list = up_list.get("matches", [])
+            up_list = up_list.get("games", up_list.get("matches", []))
         pm_map = {str(x["game_id"]): (float(x["pred_margin"]), float(x.get("margin_sigma", 13.4))) for x in up_list}
         reg_s["pred_margin"] = reg_s["game_id"].map(lambda g: pm_map[str(g)][0] if str(g) in pm_map else np.nan)
         reg_s["margin_sigma"] = reg_s["game_id"].map(lambda g: pm_map[str(g)][1] if str(g) in pm_map else np.nan)
 
-    fut_df = simulate_nfl_season_and_playoffs(reg_s, latest_t, n_sims=n_sims, seed=target_season)
+    fut_df = simulate_nfl_season_and_playoffs(
+        reg_s, latest_t, team_rating_sd=latest_sd, n_sims=n_sims, seed=target_season
+    )
     fut_df["season"] = target_season
     fut_df.to_parquet(cache_dir / "nfl_season_futures.parquet", index=False)
 

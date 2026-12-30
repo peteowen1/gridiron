@@ -121,8 +121,36 @@ def export_upcoming_nfl(
     # Fit Champion v4 Match Model on ALL completed games through max_season
     mm = fit_nfl_match_model(mdf_all, train_min_season=2018, train_max_season=max_season)
 
+    # Load latest 10k-sim playoff futures (when available) to flag Week 17-18 resting/dead-rubber risk
+    fut_p = cache_dir / "nfl_season_futures.parquet"
+    fut_by_tm: dict[str, dict[str, float]] = {}
+    if fut_p.exists():
+        try:
+            fdf = pd.read_parquet(fut_p)
+            for fr in fdf.itertuples(index=False):
+                fut_by_tm[str(fr.team).upper()] = {
+                    "make_po": float(getattr(fr, "make_playoffs_pct", 50.0)),
+                    "seed1": float(getattr(fr, "seed1_pct", 0.0)),
+                    "win_div": float(getattr(fr, "win_div_pct", 0.0)),
+                }
+        except Exception:
+            pass
+
+    def _resting_risk(week_v: int, tm_code: str) -> str:
+        if week_v < 17:
+            return "active"
+        fi = fut_by_tm.get(tm_code.upper())
+        if not fi:
+            return "active"
+        if fi["make_po"] >= 99.5 and (fi["seed1"] >= 99.0 or (fi["seed1"] <= 0.5 and (fi["win_div"] >= 99.0 or fi["win_div"] <= 0.5))):
+            return "clinched_seed"
+        if fi["make_po"] <= 0.5:
+            return "eliminated"
+        return "active"
+
     match_records: list[dict[str, Any]] = []
     up_script_rows: list[dict[str, Any]] = []
+    game_meta_by_id: dict[str, dict[str, Any]] = {}
     if not up_mdf.empty:
         comp_up = mm.predict_components(up_mdf)
         for i, r in enumerate(up_mdf.itertuples(index=False)):
@@ -145,6 +173,14 @@ def export_upcoming_nfl(
                 "source": "dome_fixed" if r.is_dome > 0.5 else "nflverse_default",
             }
             espn_g = espn_live["games"].get((str(r.away_team), str(r.home_team)), {})
+            inact_conf = bool(espn_g.get("inactives_confirmed", False))
+            h_rest_risk = _resting_risk(int(r.week), str(r.home_team))
+            a_rest_risk = _resting_risk(int(r.week), str(r.away_team))
+            game_meta_by_id[gid] = {
+                "inactives_confirmed": inact_conf,
+                "minutes_to_kickoff": espn_g.get("minutes_to_kickoff"),
+                "resting_by_team": {str(r.home_team).upper(): h_rest_risk, str(r.away_team).upper(): a_rest_risk},
+            }
             match_records.append({
                 "game_id": gid,
                 "season": int(r.season),
@@ -156,7 +192,9 @@ def export_upcoming_nfl(
                 "away_team": str(r.away_team),
                 "market_free": True,
                 "minutes_to_kickoff": espn_g.get("minutes_to_kickoff"),
-                "inactives_confirmed": bool(espn_g.get("inactives_confirmed", False)),
+                "inactives_confirmed": inact_conf,
+                "home_resting_risk": h_rest_risk,
+                "away_resting_risk": a_rest_risk,
                 "pred_margin": round(pmgn, 2),
                 "margin_sigma": round(msd, 2),
                 "pred_total": round(ptot, 2),
@@ -229,6 +267,9 @@ def export_upcoming_nfl(
         rec["practice_status"] = prac_st or "none"
         rec["p_play"] = round(p_play, 3)
         rec["is_confirmed_inactive"] = False
+        gm_m = game_meta_by_id.get(str(rec.get("game_id", "")), {})
+        rec["inactives_confirmed"] = bool(gm_m.get("inactives_confirmed", False))
+        rec["resting_risk"] = gm_m.get("resting_by_team", {}).get(tm_u, _resting_risk(int(rec.get("week", 1)), tm_u))
         enriched_props.append(rec)
     prop_records = enriched_props
 

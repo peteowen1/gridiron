@@ -42,6 +42,8 @@ def simulate_nfl_season_and_playoffs(
     season_games: pd.DataFrame,
     team_ratings: dict[str, float],
     *,
+    team_rating_sd: dict[str, float] | None = None,
+    default_rating_sd: float = 1.6,
     hfa_pts: float = 1.9,
     game_sigma: float = 13.4,
     t_df: float = 18.0,
@@ -72,6 +74,14 @@ def simulate_nfl_season_and_playoffs(
     reg = reg[reg["h_c"].isin(t2i) & reg["a_c"].isin(t2i)].copy()
 
     rating_arr = np.array([float(team_ratings.get(t, 0.0)) for t in teams], dtype=np.float64)
+    sd_map = team_rating_sd or {}
+    rating_sd_arr = np.array(
+        [float(np.clip(sd_map.get(t, default_rating_sd), 0.0, 4.5)) for t in teams],
+        dtype=np.float64,
+    )
+    # Trial-level 2D team strength matrix (n_sims, n_t) preserving epistemic uncertainty across
+    # remaining regular-season games AND all 4 rounds of the 14-team NFL Playoff bracket!
+    rating_sim = rating_arr[None, :] + rng.normal(0.0, rating_sd_arr[None, :], size=(n_sims, n_t))
 
     # Accumulate locked completed regular-season stats
     base_wins = np.zeros(n_t, dtype=np.float64)
@@ -111,7 +121,12 @@ def simulate_nfl_season_and_playoffs(
 
     t_scale = np.sqrt((t_df - 2.0) / t_df)
     for hi, ai, pm, ps, same_div, same_conf in rem_games:
-        m_draw = pm + ps * t_scale * rng.standard_t(t_df, size=n_sims)
+        # Couple regular-season simulation draws to trial-level latent team strength deviation
+        trial_shift = (rating_sim[:, hi] - rating_arr[hi]) - (rating_sim[:, ai] - rating_arr[ai])
+        # Avoid double-counting epistemic SD already inside margin_sigma
+        ep_var = rating_sd_arr[hi] ** 2 + rating_sd_arr[ai] ** 2
+        al_ps = float(np.sqrt(max(64.0, ps * ps - ep_var)))
+        m_draw = pm + trial_shift + al_ps * t_scale * rng.standard_t(t_df, size=n_sims)
         h_win = (m_draw > 0.0).astype(np.float64)
         a_win = 1.0 - h_win
         wins[:, hi] += h_win
@@ -145,13 +160,16 @@ def simulate_nfl_season_and_playoffs(
         for dn in dnames:
             conf_divs[conf].append([t2i[t] for t, (_, d) in NFL_DIVISIONS.items() if d == dn])
 
+    sim_idx = np.arange(n_sims)
+
     def _sim_playoff_game(home_ids: np.ndarray, away_ids: np.ndarray, neutral: bool = False) -> np.ndarray:
-        diff = rating_arr[home_ids] - rating_arr[away_ids] + (0.0 if neutral else hfa_pts)
-        draw = diff + game_sigma * t_scale * rng.standard_t(t_df, size=len(home_ids))
+        diff = rating_sim[sim_idx, home_ids] - rating_sim[sim_idx, away_ids] + (0.0 if neutral else hfa_pts)
+        ep_var = rating_sd_arr[home_ids] ** 2 + rating_sd_arr[away_ids] ** 2
+        al_sd = np.sqrt(np.maximum(64.0, game_sigma * game_sigma - ep_var))
+        draw = diff + al_sd * t_scale * rng.standard_t(t_df, size=len(home_ids))
         return np.where(draw > 0.0, home_ids, away_ids)
 
     conf_winners: dict[str, np.ndarray] = {}
-    sim_idx = np.arange(n_sims)
 
     for conf in ("AFC", "NFC"):
         # 1) 4 Division winners

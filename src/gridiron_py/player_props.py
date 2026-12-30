@@ -45,8 +45,8 @@ from .weather import is_stadium_enclosed
 PROP_SPECS: dict[str, dict[str, Any]] = {
     "passing_yards": {"positions": ("QB",), "min_prev_games": 2, "kind": "continuous", "dist": "normal", "floor_sd": 25.0},
     "passing_tds": {"positions": ("QB",), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.5},
-    "rushing_yards": {"positions": ("RB", "QB"), "min_prev_games": 2, "kind": "continuous", "dist": "normal_gamma", "floor_sd": 8.0},
-    "receiving_yards": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "continuous", "dist": "normal_gamma", "floor_sd": 8.0},
+    "rushing_yards": {"positions": ("RB", "QB"), "min_prev_games": 2, "kind": "continuous", "dist": "gamma", "floor_sd": 8.0},
+    "receiving_yards": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "continuous", "dist": "gamma", "floor_sd": 8.0},
     "receptions": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.6},
     "anytime_td": {"positions": ("RB", "WR", "TE", "QB"), "min_prev_games": 2, "kind": "binary", "dist": "bernoulli", "floor_sd": 0.0},
 }
@@ -419,7 +419,7 @@ class PropHead:
         if self.dist == "negbin":
             return negbin_over_prob(mu, self.nb_r, line)
         if self.dist == "gamma":
-            pz_i = self.p_zero_base * np.exp(-np.maximum(0.0, mu) / 25.0)
+            pz_i = np.clip(self.p_zero_base * np.exp(-np.maximum(0.0, mu) / 20.0), 0.0, 0.45)
             return gamma_over_prob(mu, sigma, line, p_zero=pz_i)
         if self.dist == "normal_gamma":
             return normal_gamma_over_prob(mu, sigma, line, w_norm=0.50, p_zero=0.0)
@@ -1859,7 +1859,7 @@ def fit_nfl_player_prop_models(
         sigma_mdl = None
         nb_r = 10.0
         cal = TemperatureCalibrator()
-        p_zero = float(np.mean(y <= 0.0)) if dist == "gamma" else 0.0
+        p_zero_base = float(np.mean(y <= 0.0)) if dist == "gamma" else 0.0
         if oof_y_list:
             oy = np.concatenate(oof_y_list)
             op = np.concatenate(oof_p_list)
@@ -1873,12 +1873,16 @@ def fit_nfl_player_prop_models(
                 sigma_mdl = HeteroscedasticSigmaModel.fit(
                     oy, op, on, oex, alpha=120.0, scale_floor=spec["floor_sd"]
                 )
+                if dist == "gamma":
+                    # Moment-matched empirical zero-mass intercept: E[p_zero_base * exp(-mu/20)] == P(y <= 0)
+                    exp_decay = float(np.mean(np.exp(-np.maximum(0.0, op) / 20.0)))
+                    p_zero_base = float(np.clip(float(np.mean(oy <= 0.0)) / max(0.05, exp_decay), 0.0, 0.45))
 
         heads[prop] = PropHead(
             prop=prop, kind=kind, dist=dist, feature_cols=_prop_feature_cols(prop),
             coef=w, intercept=b, feat_mu=fmu, feat_sd=fsd, resid_sd=rsd,
             lgbm_model=lgb_mdl, catboost_model=cb_mdl, w_lin=w_lin, w_lgb=w_lgb, w_cb=w_cb,
-            sigma_model=sigma_mdl, nb_r=nb_r, calibrator=cal, p_zero_base=min(0.25, p_zero),
+            sigma_model=sigma_mdl, nb_r=nb_r, calibrator=cal, p_zero_base=p_zero_base,
             qb_rush_fallback=qb_rush_fb, sigma_extra_cols=sig_cols,
         )
 
@@ -1942,7 +1946,7 @@ def evaluate_nfl_player_props_oos(
             if head.dist == "negbin":
                 crps_m = float(np.mean(negbin_crps(y, pred, head.nb_r)))
             elif head.dist == "gamma":
-                pz_i = head.p_zero_base * np.exp(-np.maximum(0.0, pred) / 25.0)
+                pz_i = np.clip(head.p_zero_base * np.exp(-np.maximum(0.0, pred) / 20.0), 0.0, 0.45)
                 crps_m = float(np.mean(gamma_crps(y, pred, sig, p_zero=pz_i)))
             elif head.dist == "normal_gamma":
                 crps_m = float(np.mean(normal_gamma_crps(y, pred, sig, w_norm=0.50, p_zero=0.0)))
@@ -2017,7 +2021,8 @@ def predict_upcoming_props(
                 rec["prob_yes"] = round(mu_i, 4)
                 rec["fair_odds_yes"] = round(1.0 / max(0.005, mu_i), 2)
             else:
-                pz_i = head.p_zero_base * math.exp(-max(0.0, mu_i) / 25.0) if head.dist == "gamma" else 0.0
+                pz_i = min(0.45, head.p_zero_base * math.exp(-max(0.0, mu_i) / 20.0)) if head.dist == "gamma" else 0.0
+                rec["p_zero"] = round(float(pz_i), 4)
                 rec["alt_lines"] = alt_line_ladder(
                     prop, mu_i, sd_i, nb_r=head.nb_r, p_zero=pz_i
                 )
