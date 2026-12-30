@@ -45,6 +45,8 @@ def simulate_nfl_season_and_playoffs(
     team_rating_sd: dict[str, float] | None = None,
     default_rating_sd: float = 1.6,
     hfa_pts: float = 1.9,
+    playoff_hfa_pts: float = 2.4,
+    div_bye_pts: float = 1.0,
     game_sigma: float = 13.4,
     t_df: float = 18.0,
     n_sims: int = 10_000,
@@ -162,8 +164,15 @@ def simulate_nfl_season_and_playoffs(
 
     sim_idx = np.arange(n_sims)
 
-    def _sim_playoff_game(home_ids: np.ndarray, away_ids: np.ndarray, neutral: bool = False) -> np.ndarray:
-        diff = rating_sim[sim_idx, home_ids] - rating_sim[sim_idx, away_ids] + (0.0 if neutral else hfa_pts)
+    def _sim_playoff_game(
+        home_ids: np.ndarray,
+        away_ids: np.ndarray,
+        *,
+        neutral: bool = False,
+        extra_home_pts: float = 0.0,
+    ) -> np.ndarray:
+        hfa = 0.0 if neutral else (playoff_hfa_pts + extra_home_pts)
+        diff = rating_sim[sim_idx, home_ids] - rating_sim[sim_idx, away_ids] + hfa
         ep_var = rating_sd_arr[home_ids] ** 2 + rating_sd_arr[away_ids] ** 2
         al_sd = np.sqrt(np.maximum(64.0, game_sigma * game_sigma - ep_var))
         draw = diff + al_sd * t_scale * rng.standard_t(t_df, size=len(home_ids))
@@ -217,10 +226,11 @@ def simulate_nfl_season_and_playoffs(
         reseed_ord = np.argsort(wc_ranks, axis=1)  # ascending seed rank: [best, mid, worst]
         wc_sorted = wc_teams[sim_idx[:, None], reseed_ord]
 
-        # Divisional Round: #1 hosts lowest remaining (worst seed), best WC hosts mid WC
+        # Divisional Round: #1 hosts lowest remaining (with empirical first-round bye rest edge),
+        # best WC winner hosts mid WC winner
         for arr in (seeds[:, 0], wc_sorted[:, 0], wc_sorted[:, 1], wc_sorted[:, 2]):
             np.add.at(div_rd_cnt, arr, 1.0)
-        div1 = _sim_playoff_game(seeds[:, 0], wc_sorted[:, 2])
+        div1 = _sim_playoff_game(seeds[:, 0], wc_sorted[:, 2], extra_home_pts=div_bye_pts)
         div2 = _sim_playoff_game(wc_sorted[:, 0], wc_sorted[:, 1])
 
         # Conference Championship: higher seed hosts (if #1 won div1, #1 hosts; else div2's winner had better seed unless upset)

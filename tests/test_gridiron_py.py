@@ -473,6 +473,11 @@ def test_nfl_season_simulator_invariants() -> None:
     nyj_sb = float(fut.loc[fut["team"] == "NYJ", "win_sb_pct"].iloc[0])
     assert buf_sb > nyj_sb + 5.0
 
+    # Playoff HFA + #1-seed Divisional Bye monotonicity check (with identical seed for paired comparison)
+    fut_nobye = simulate_nfl_season_and_playoffs(sched, ratings, playoff_hfa_pts=1.9, div_bye_pts=0.0, n_sims=2_000, seed=42)
+    fut_bye = simulate_nfl_season_and_playoffs(sched, ratings, playoff_hfa_pts=3.0, div_bye_pts=2.5, n_sims=2_000, seed=42)
+    assert float(fut_bye.loc[fut_bye["team"] == "BUF", "win_sb_pct"].iloc[0]) > float(fut_nobye.loc[fut_nobye["team"] == "BUF", "win_sb_pct"].iloc[0])
+
 
 def test_fourth_down_wp_surface_monotonicity() -> None:
     from gridiron_py.fourth_down_and_returns import _approx_wp_from_state
