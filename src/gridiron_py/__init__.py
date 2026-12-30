@@ -92,6 +92,11 @@ from .scheme_and_penalties import (
     evaluate_and_rate_qb_vs_ol_sacks,
     evaluate_and_rate_scheme_and_routes,
 )
+from .sgp_copula import (
+    NFLSGPCopulaModel,
+    SGP_SLOTS,
+    fit_and_evaluate_sgp_copula,
+)
 from .simulator import NFL_DIVISIONS, simulate_nfl_season_and_playoffs
 from .skill_models import (
     XFGModel,
@@ -156,6 +161,7 @@ __all__ = [
     "NFLMatchModel",
     "NFLPropConfig",
     "NFLPropModels",
+    "NFLSGPCopulaModel",
     "NFLVenue",
     "NFLXRAPMConfig",
     "NFL_CACHE_DIR",
@@ -170,6 +176,7 @@ __all__ = [
     "PropHead",
     "RUSH_EXTRA_COLS",
     "RidgeRatingConfig",
+    "SGP_SLOTS",
     "STARTER_PLAYS_PER_GAME",
     "TOTAL_FEATS",
     "TemperatureCalibrator",
@@ -219,6 +226,7 @@ __all__ = [
     "evaluate_wp_oos",
     "fetch_espn_nfl_scoreboard_and_inactives",
     "fetch_openmeteo_kickoff_forecast",
+    "fit_and_evaluate_sgp_copula",
     "fit_dual_track_epv_model",
     "fit_dual_track_wp_model",
     "fit_negbin_dispersion",
