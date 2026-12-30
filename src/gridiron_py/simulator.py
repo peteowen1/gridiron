@@ -85,17 +85,34 @@ def simulate_nfl_season_and_playoffs(
     # remaining regular-season games AND all 4 rounds of the 14-team NFL Playoff bracket!
     rating_sim = rating_arr[None, :] + rng.normal(0.0, rating_sd_arr[None, :], size=(n_sims, n_t))
 
-    # Accumulate locked completed regular-season stats
+    # Accumulate locked completed regular-season stats + exact schedule/H2H matrices
     base_wins = np.zeros(n_t, dtype=np.float64)
     base_div_wins = np.zeros(n_t, dtype=np.float64)
     base_conf_wins = np.zeros(n_t, dtype=np.float64)
     base_pd = np.zeros(n_t, dtype=np.float64)
+    games_played = np.zeros(n_t, dtype=np.float64)
+    div_games = np.zeros(n_t, dtype=np.float64)
+    conf_games = np.zeros(n_t, dtype=np.float64)
+    sched_cnt = np.zeros((n_t, n_t), dtype=np.int16)
+    base_h2h_half = np.zeros((n_t, n_t), dtype=np.int16)  # 2 per win, 1 per tie
+
+    team_div_id = np.array([NFL_DIVISIONS[t][1] for t in teams], dtype=object)
 
     rem_games: list[tuple[int, int, float, float, bool, bool]] = []
     for r in reg.itertuples(index=False):
         hi, ai = t2i[str(r.h_c)], t2i[str(r.a_c)]
         same_div = NFL_DIVISIONS[str(r.h_c)][1] == NFL_DIVISIONS[str(r.a_c)][1]
         same_conf = NFL_DIVISIONS[str(r.h_c)][0] == NFL_DIVISIONS[str(r.a_c)][0]
+        games_played[hi] += 1.0
+        games_played[ai] += 1.0
+        sched_cnt[hi, ai] += 1
+        sched_cnt[ai, hi] += 1
+        if same_div:
+            div_games[hi] += 1.0
+            div_games[ai] += 1.0
+        if same_conf:
+            conf_games[hi] += 1.0
+            conf_games[ai] += 1.0
         if pd.notna(r.home_score) and pd.notna(r.away_score):
             mgn = float(r.home_score) - float(r.away_score)
             base_pd[hi] += mgn
@@ -104,6 +121,8 @@ def simulate_nfl_season_and_playoffs(
             aw = 1.0 - hw
             base_wins[hi] += hw
             base_wins[ai] += aw
+            base_h2h_half[hi, ai] += int(round(2.0 * hw))
+            base_h2h_half[ai, hi] += int(round(2.0 * aw))
             if same_div:
                 base_div_wins[hi] += hw
                 base_div_wins[ai] += aw
@@ -120,6 +139,7 @@ def simulate_nfl_season_and_playoffs(
     div_wins = np.broadcast_to(base_div_wins, (n_sims, n_t)).copy()
     conf_wins = np.broadcast_to(base_conf_wins, (n_sims, n_t)).copy()
     pt_diff = np.broadcast_to(base_pd, (n_sims, n_t)).copy()
+    h2h_half = np.broadcast_to(base_h2h_half[None, :, :], (n_sims, n_t, n_t)).copy()
 
     t_scale = np.sqrt((t_df - 2.0) / t_df)
     for hi, ai, pm, ps, same_div, same_conf in rem_games:
@@ -135,6 +155,9 @@ def simulate_nfl_season_and_playoffs(
         wins[:, ai] += a_win
         pt_diff[:, hi] += m_draw
         pt_diff[:, ai] -= m_draw
+        h_half = (2 * (m_draw > 0.0)).astype(np.int16)
+        h2h_half[:, hi, ai] += h_half
+        h2h_half[:, ai, hi] += (2 - h_half)
         if same_div:
             div_wins[:, hi] += h_win
             div_wins[:, ai] += a_win
@@ -142,11 +165,171 @@ def simulate_nfl_season_and_playoffs(
             conf_wins[:, hi] += h_win
             conf_wins[:, ai] += a_win
 
-    # Composite NFL tiebreaker key: Wins > Div/Conf wins > Point Diff > tiny random jitter
-    # Separate division key (uses div_wins) vs conference/wildcard key (uses conf_wins)
-    jitter = rng.uniform(0.0, 1e-6, size=(n_sims, n_t))
-    div_key = wins * 1e5 + div_wins * 1e3 + conf_wins * 100.0 + np.clip(pt_diff, -400.0, 400.0) * 0.1 + jitter
-    conf_key = wins * 1e5 + conf_wins * 1e3 + np.clip(pt_diff, -400.0, 400.0) * 0.1 + jitter
+    # Exact NFL win percentages + Strength of Victory (SOV) + Strength of Schedule (SOS)
+    win_pct = wins / np.maximum(1.0, games_played)[None, :]
+    div_pct = div_wins / np.maximum(1.0, div_games)[None, :]
+    conf_pct = conf_wins / np.maximum(1.0, conf_games)[None, :]
+    beaten_cnt = (h2h_half // 2).astype(np.float32)  # exact integer victories (ties excluded per NFL SOV rule)
+    sov_num = np.einsum("sij,sj->si", beaten_cnt, wins.astype(np.float32))
+    sov_den = np.einsum("sij,j->si", beaten_cnt, games_played.astype(np.float32))
+    sov = (sov_num / np.maximum(1.0, sov_den)).astype(np.float64)
+    sched_f = sched_cnt.astype(np.float64)
+    sos_den = np.maximum(1.0, (sched_f * games_played[None, :]).sum(axis=1))
+    sos = (wins @ sched_f.T) / sos_den[None, :]
+    jitter = rng.uniform(0.0, 1e-8, size=(n_sims, n_t))
+
+    # Cache common opponents per sorted tuple of tied teams (constant across all n_sims)
+    _comm_cache: dict[tuple[int, ...], tuple[int, ...]] = {}
+
+    def _common_opps(grp: tuple[int, ...]) -> tuple[int, ...]:
+        res = _comm_cache.get(grp)
+        if res is not None:
+            return res
+        g_set = set(grp)
+        comm = tuple(
+            o for o in range(n_t)
+            if o not in g_set and all(sched_cnt[t, o] > 0 for t in grp)
+        )
+        _comm_cache[grp] = comm
+        return comm
+
+    def _filter_max(cand: list[int], vals: list[float], tol: float = 1e-12) -> list[int]:
+        mx = max(vals)
+        return [c for c, v in zip(cand, vals) if v >= mx - tol]
+
+    def _break_division_tie(s: int, tied: list[int]) -> int:
+        """Exact official NFL Division Tiebreaker (H2H -> Div -> Common -> Conf -> SOV -> SOS -> PD)."""
+        cur = list(tied)
+        while len(cur) > 1:
+            n_cur = len(cur)
+            # Rule 1: Head-to-head win% among tied clubs
+            h2h_g = [int(sum(sched_cnt[t, o] for o in cur if o != t)) for t in cur]
+            if all(g > 0 for g in h2h_g):
+                h2h_p = [
+                    0.5 * float(sum(int(h2h_half[s, t, o]) for o in cur if o != t)) / g
+                    for t, g in zip(cur, h2h_g)
+                ]
+                nxt = _filter_max(cur, h2h_p)
+                if len(nxt) < n_cur:
+                    cur = nxt
+                    continue
+            # Rule 2: Division win%
+            nxt = _filter_max(cur, [float(div_pct[s, t]) for t in cur])
+            if len(nxt) < n_cur:
+                cur = nxt
+                continue
+            # Rule 3: Common games win%
+            comm = _common_opps(tuple(sorted(cur)))
+            if comm:
+                cg = [int(sum(sched_cnt[t, o] for o in comm)) for t in cur]
+                if all(g > 0 for g in cg):
+                    cp = [
+                        0.5 * float(sum(int(h2h_half[s, t, o]) for o in comm)) / g
+                        for t, g in zip(cur, cg)
+                    ]
+                    nxt = _filter_max(cur, cp)
+                    if len(nxt) < n_cur:
+                        cur = nxt
+                        continue
+            # Rule 4: Conference win%
+            nxt = _filter_max(cur, [float(conf_pct[s, t]) for t in cur])
+            if len(nxt) < n_cur:
+                cur = nxt
+                continue
+            # Rule 5: Strength of Victory (SOV)
+            nxt = _filter_max(cur, [float(sov[s, t]) for t in cur])
+            if len(nxt) < n_cur:
+                cur = nxt
+                continue
+            # Rule 6: Strength of Schedule (SOS)
+            nxt = _filter_max(cur, [float(sos[s, t]) for t in cur])
+            if len(nxt) < n_cur:
+                cur = nxt
+                continue
+            # Rule 7: Point Differential + tiny jitter
+            return max(cur, key=lambda t: float(pt_diff[s, t]) + float(jitter[s, t]))
+        return cur[0]
+
+    def _break_interdiv_tie(s: int, tied: list[int], *, apply_div_first: bool) -> int:
+        """Exact official NFL Wildcard/Seeding Tiebreaker (Div-collapse -> H2H/Sweep -> Conf -> Common>=4 -> SOV -> SOS -> PD)."""
+        cur = list(tied)
+        while len(cur) > 1:
+            # Wildcard pre-step: if 2+ clubs from same division are tied, keep only top club per division
+            if apply_div_first:
+                by_div: dict[Any, list[int]] = {}
+                for t in cur:
+                    by_div.setdefault(team_div_id[t], []).append(t)
+                if any(len(v) > 1 for v in by_div.values()):
+                    cur = [_break_division_tie(s, v) if len(v) > 1 else v[0] for v in by_div.values()]
+                    if len(cur) == 1:
+                        return cur[0]
+            n_cur = len(cur)
+            # Rule 1: Head-to-head (exact for 2 clubs; sweep-win or sweep-loss for 3+ clubs)
+            if n_cur == 2:
+                a, b = cur[0], cur[1]
+                if sched_cnt[a, b] > 0:
+                    ha, hb = int(h2h_half[s, a, b]), int(h2h_half[s, b, a])
+                    if ha != hb:
+                        return a if ha > hb else b
+            else:
+                # 3+ team H2H sweep: applies if one club defeated all others (wins) or lost to all others (eliminated)
+                all_played = all(sched_cnt[a, b] > 0 for i_a, a in enumerate(cur) for b in cur[i_a + 1 :])
+                if all_played:
+                    swept_win = [
+                        t for t in cur
+                        if all(int(h2h_half[s, t, o]) == 2 * int(sched_cnt[t, o]) for o in cur if o != t)
+                    ]
+                    if len(swept_win) == 1:
+                        return swept_win[0]
+                    swept_loss = {
+                        t for t in cur
+                        if all(int(h2h_half[s, t, o]) == 0 for o in cur if o != t)
+                    }
+                    if swept_loss and len(swept_loss) < n_cur:
+                        cur = [t for t in cur if t not in swept_loss]
+                        continue
+            # Rule 2: Conference win%
+            nxt = _filter_max(cur, [float(conf_pct[s, t]) for t in cur])
+            if len(nxt) < n_cur:
+                cur = nxt
+                continue
+            # Rule 3: Common games win% (minimum 4 games required per NFL Wildcard rule)
+            comm = _common_opps(tuple(sorted(cur)))
+            if comm:
+                cg = [int(sum(sched_cnt[t, o] for o in comm)) for t in cur]
+                if min(cg) >= 4:
+                    cp = [
+                        0.5 * float(sum(int(h2h_half[s, t, o]) for o in comm)) / g
+                        for t, g in zip(cur, cg)
+                    ]
+                    nxt = _filter_max(cur, cp)
+                    if len(nxt) < n_cur:
+                        cur = nxt
+                        continue
+            # Rule 4: Strength of Victory (SOV)
+            nxt = _filter_max(cur, [float(sov[s, t]) for t in cur])
+            if len(nxt) < n_cur:
+                cur = nxt
+                continue
+            # Rule 5: Strength of Schedule (SOS)
+            nxt = _filter_max(cur, [float(sos[s, t]) for t in cur])
+            if len(nxt) < n_cur:
+                cur = nxt
+                continue
+            # Rule 6: Point Differential + tiny jitter
+            return max(cur, key=lambda t: float(pt_diff[s, t]) + float(jitter[s, t]))
+        return cur[0]
+
+    def _pick_top_k_seeds(s: int, pool: list[int], k: int, *, apply_div_first: bool) -> list[int]:
+        rem = list(pool)
+        out: list[int] = []
+        for _ in range(k):
+            best_wp = max(float(win_pct[s, t]) for t in rem)
+            tied = [t for t in rem if float(win_pct[s, t]) >= best_wp - 1e-12]
+            winner = tied[0] if len(tied) == 1 else _break_interdiv_tie(s, tied, apply_div_first=apply_div_first)
+            out.append(winner)
+            rem.remove(winner)
+        return out
 
     div_win_cnt = np.zeros(n_t, dtype=np.float64)
     seed1_cnt = np.zeros(n_t, dtype=np.float64)
@@ -181,31 +364,48 @@ def simulate_nfl_season_and_playoffs(
     conf_winners: dict[str, np.ndarray] = {}
 
     for conf in ("AFC", "NFC"):
-        # 1) 4 Division winners
+        # 1) 4 Division winners (vectorized fast-path + exact NFL tiebreaker on tied trials)
         d_winners = np.empty((n_sims, 4), dtype=np.int32)
-        all_conf_teams = []
+        all_conf_teams: list[int] = []
         for di, d_members in enumerate(conf_divs[conf]):
             all_conf_teams.extend(d_members)
-            sub_k = div_key[:, d_members]
-            best_pos = np.argmax(sub_k, axis=1)
-            w_arr = np.asarray(d_members, dtype=np.int32)[best_pos]
+            dm_arr = np.asarray(d_members, dtype=np.int32)
+            sub_wp = win_pct[:, d_members]
+            max_wp = sub_wp.max(axis=1, keepdims=True)
+            is_top = sub_wp >= (max_wp - 1e-12)
+            n_top = is_top.sum(axis=1)
+            w_arr = dm_arr[np.argmax(sub_wp, axis=1)].copy()
+            tied_trials = np.where(n_top > 1)[0]
+            for s in tied_trials:
+                tied_m = [d_members[j] for j in range(len(d_members)) if is_top[s, j]]
+                w_arr[s] = _break_division_tie(int(s), tied_m)
             d_winners[:, di] = w_arr
             np.add.at(div_win_cnt, w_arr, 1.0)
 
-        # Rank 4 division winners -> Seeds #1..#4
-        dw_scores = conf_key[sim_idx[:, None], d_winners]
-        dw_order = np.argsort(-dw_scores, axis=1)
+        # Rank 4 division winners -> Seeds #1..#4 (exact NFL tiebreaker whenever any 2 tie on win_pct)
+        dw_wp = win_pct[sim_idx[:, None], d_winners]
+        dw_order = np.argsort(-dw_wp, axis=1)
         seeds_1_4 = d_winners[sim_idx[:, None], dw_order]
+        dw_wp_sorted = dw_wp[sim_idx[:, None], dw_order]
+        dw_has_tie = np.any(np.abs(np.diff(dw_wp_sorted, axis=1)) < 1e-12, axis=1)
+        for s in np.where(dw_has_tie)[0]:
+            seeds_1_4[s] = _pick_top_k_seeds(int(s), d_winners[s].tolist(), 4, apply_div_first=False)
 
-        # 2) Top 3 remaining teams in conference -> Wildcard Seeds #5..#7
+        # 2) Top 3 remaining teams in conference -> Wildcard Seeds #5..#7 (exact NFL wildcard tiebreaker)
         c_teams = np.asarray(all_conf_teams, dtype=np.int32)
-        c_scores = conf_key[:, c_teams].copy()
-        # Mask out the 4 division winners
+        c_wp = win_pct[:, c_teams].copy()
         for di in range(4):
             is_dw = c_teams[None, :] == d_winners[:, di : di + 1]
-            c_scores[is_dw] = -1e12
-        wc_order = np.argsort(-c_scores, axis=1)[:, :3]
-        seeds_5_7 = c_teams[wc_order]
+            c_wp[is_dw] = -1.0
+        wc_ord_all = np.argsort(-c_wp, axis=1)
+        seeds_5_7 = c_teams[wc_ord_all[:, :3]]
+        wc_wp_top4 = c_wp[sim_idx[:, None], wc_ord_all[:, :4]]
+        # Need exact tiebreak if any tie within top 3 OR between 3rd and 4th wildcard contender
+        wc_has_tie = np.any(np.abs(np.diff(wc_wp_top4, axis=1)) < 1e-12, axis=1)
+        for s in np.where(wc_has_tie)[0]:
+            dw_set = set(d_winners[s].tolist())
+            rem_conf = [t for t in all_conf_teams if t not in dw_set]
+            seeds_5_7[s] = _pick_top_k_seeds(int(s), rem_conf, 3, apply_div_first=True)
 
         seeds = np.concatenate([seeds_1_4, seeds_5_7], axis=1)  # (n_sims, 7)
         np.add.at(seed1_cnt, seeds[:, 0], 1.0)

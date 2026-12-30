@@ -479,6 +479,59 @@ def test_nfl_season_simulator_invariants() -> None:
     assert float(fut_bye.loc[fut_bye["team"] == "BUF", "win_sb_pct"].iloc[0]) > float(fut_nobye.loc[fut_nobye["team"] == "BUF", "win_sb_pct"].iloc[0])
 
 
+def test_nfl_simulator_exact_h2h_and_sov_tiebreakers() -> None:
+    from gridiron_py.simulator import NFL_DIVISIONS, simulate_nfl_season_and_playoffs
+
+    teams = sorted(NFL_DIVISIONS.keys())
+    ratings = {t: 0.0 for t in teams}
+
+    # Case 1: Exact Rule #1 Head-to-Head beats Division Record & Point Differential!
+    # CHI & DET finish tied 3-1; CHI swept DET 2-0 H2H (by +1 each), while DET went 2-0 vs GB/MIN (+30 each)
+    # and CHI went 1-1 vs GB/MIN (losing by -40 to GB -> DET has better div_pct if H2H wasn't first? Wait:
+    # make both 3-1 overall where CHI beats DET twice (+1) & beats AFC team (+1), loses to MIN (-40) -> div 2-1, PD -37;
+    # DET beats GB (+30), MIN (+30), AFC team (+30), loses to CHI twice -> wait to tie 3-2 overall:
+    # CHI beats DET (2-0) + beats NYJ (1-0), loses to GB (-40) & MIN (-40) -> 3-2 overall, 2-2 div, PD -77
+    # DET beats GB (+30), MIN (+30), GB (+30), loses to CHI twice (-1 each) -> 3-2 overall, 3-2 div, PD +88!
+    # Even though DET has BETTER div_pct (3/5 vs 2/4? Make same div_games=4: DET beats GB, MIN, MIN -> 3-1 div? Wait 2 losses to CHI = 3-2 div = 0.60 > CHI 2-2 div = 0.50!)
+    # NFL Rule #1 H2H (CHI 2-0 vs DET) MUST give CHI 100.0% NFC North!
+    g_h2h = pd.DataFrame([
+        {"game_id": "1", "season": 2026, "week": 1, "game_type": "REG", "home_team": "CHI", "away_team": "DET", "home_score": 21.0, "away_score": 20.0},
+        {"game_id": "2", "season": 2026, "week": 2, "game_type": "REG", "home_team": "DET", "away_team": "CHI", "home_score": 20.0, "away_score": 21.0},
+        {"game_id": "3", "season": 2026, "week": 3, "game_type": "REG", "home_team": "CHI", "away_team": "GB", "home_score": 0.0, "away_score": 40.0},
+        {"game_id": "4", "season": 2026, "week": 4, "game_type": "REG", "home_team": "CHI", "away_team": "MIN", "home_score": 0.0, "away_score": 40.0},
+        {"game_id": "5", "season": 2026, "week": 5, "game_type": "REG", "home_team": "CHI", "away_team": "NYJ", "home_score": 14.0, "away_score": 13.0},
+        {"game_id": "6", "season": 2026, "week": 3, "game_type": "REG", "home_team": "DET", "away_team": "GB", "home_score": 37.0, "away_score": 7.0},
+        {"game_id": "7", "season": 2026, "week": 4, "game_type": "REG", "home_team": "DET", "away_team": "MIN", "home_score": 37.0, "away_score": 7.0},
+        {"game_id": "8", "season": 2026, "week": 5, "game_type": "REG", "home_team": "DET", "away_team": "GB", "home_score": 37.0, "away_score": 7.0},
+        # Give GB/MIN losses so neither ties CHI/DET at 3-2 (0.600)
+        {"game_id": "9", "season": 2026, "week": 6, "game_type": "REG", "home_team": "SF", "away_team": "GB", "home_score": 30.0, "away_score": 0.0},
+        {"game_id": "10", "season": 2026, "week": 6, "game_type": "REG", "home_team": "SF", "away_team": "MIN", "home_score": 30.0, "away_score": 0.0},
+        {"game_id": "11", "season": 2026, "week": 7, "game_type": "REG", "home_team": "LA", "away_team": "MIN", "home_score": 30.0, "away_score": 0.0},
+    ])
+    fut_h2h = simulate_nfl_season_and_playoffs(g_h2h, ratings, n_sims=200, seed=7)
+    assert float(fut_h2h.loc[fut_h2h["team"] == "CHI", "win_div_pct"].iloc[0]) == 100.0
+    assert float(fut_h2h.loc[fut_h2h["team"] == "DET", "win_div_pct"].iloc[0]) == 0.0
+
+    # Case 2: Exact Rule #5 Strength of Victory (SOV) beats Point Differential!
+    # DEN & KC split H2H 1-1, both 2-1 in AFC West (both beat LV), both 2-1 in AFC, no other common games;
+    # DEN beats 2-0 SF (by +1), KC beats 0-2 ARI (by +50) -> identical wins (3-1), H2H (1-1), div (2-1), common (1-0), conf (2-1),
+    # KC has huge PD (+50 vs +1), BUT DEN beat SF (1.000) vs KC beat ARI (0.000) -> DEN MUST win AFC West 100.0% on SOV!
+    g_sov = pd.DataFrame([
+        {"game_id": "1", "season": 2026, "week": 1, "game_type": "REG", "home_team": "DEN", "away_team": "KC", "home_score": 21.0, "away_score": 20.0},
+        {"game_id": "2", "season": 2026, "week": 2, "game_type": "REG", "home_team": "KC", "away_team": "DEN", "home_score": 21.0, "away_score": 20.0},
+        {"game_id": "3", "season": 2026, "week": 3, "game_type": "REG", "home_team": "DEN", "away_team": "LV", "home_score": 21.0, "away_score": 20.0},
+        {"game_id": "4", "season": 2026, "week": 3, "game_type": "REG", "home_team": "KC", "away_team": "LV", "home_score": 50.0, "away_score": 0.0},
+        {"game_id": "5", "season": 2026, "week": 4, "game_type": "REG", "home_team": "DEN", "away_team": "SF", "home_score": 21.0, "away_score": 20.0},
+        {"game_id": "6", "season": 2026, "week": 4, "game_type": "REG", "home_team": "KC", "away_team": "ARI", "home_score": 60.0, "away_score": 0.0},
+        # Make SF strong (2-1) and ARI weak (0-3)
+        {"game_id": "7", "season": 2026, "week": 5, "game_type": "REG", "home_team": "SF", "away_team": "ARI", "home_score": 30.0, "away_score": 0.0},
+        {"game_id": "8", "season": 2026, "week": 6, "game_type": "REG", "home_team": "SF", "away_team": "ARI", "home_score": 30.0, "away_score": 0.0},
+    ])
+    fut_sov = simulate_nfl_season_and_playoffs(g_sov, ratings, n_sims=200, seed=7)
+    assert float(fut_sov.loc[fut_sov["team"] == "DEN", "win_div_pct"].iloc[0]) == 100.0
+    assert float(fut_sov.loc[fut_sov["team"] == "KC", "win_div_pct"].iloc[0]) == 0.0
+
+
 def test_fourth_down_wp_surface_monotonicity() -> None:
     from gridiron_py.fourth_down_and_returns import _approx_wp_from_state
 
