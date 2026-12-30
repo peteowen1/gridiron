@@ -37,6 +37,7 @@ from gridiron_py import (
     fit_nfl_match_model,
     fit_nfl_player_prop_models,
     is_stadium_enclosed,
+    merge_espn_live_injuries,
     predict_upcoming_props,
     sync_nfl_historical_forecast_weather,
 )
@@ -76,10 +77,18 @@ def export_upcoming_nfl(
         "games": {}, "inactives_by_team": {}, "injuries_by_team": {}
     }
 
+    # Inject live ESPN Wed-Sun injury reports & T-90m inactives into `injs` BEFORE feature building
+    # so Match v7 (xRAPM missing starters, backup QB swaps) and Props v2.5 (teammate-out usage
+    # redistribution, rb1_inj_promo, self_questionable) reflect live availability with exact parity!
+    up_games_for_inj = games[games["home_score"].isna()].copy()
+    injs_live = merge_espn_live_injuries(
+        injs, espn_live, up_games_for_inj, players_bio=players, player_week=pw
+    )
+
     # 1) Build match features including upcoming unplayed games (Match v7 + Draft-Capital QB Prior + Open-Meteo Forecast Parity)
     mdf_all = build_nfl_match_features(
         games, player_week=pw, pbp_team_game=pbp_t,
-        injuries=injs, snap_counts=snaps, xrapm_asof=xrapm_asof,
+        injuries=injs_live, snap_counts=snaps, xrapm_asof=xrapm_asof,
         depth_charts=dcharts, forecast_weather=fc_wx, players_bio=players,
         min_season=2018, include_upcoming=True,
     )
@@ -171,7 +180,7 @@ def export_upcoming_nfl(
     mscript_full = pd.concat([mscript_hist, pd.DataFrame(up_script_rows)], ignore_index=True)
 
     feat_hist, causal_state = _build_causal_state_and_features(
-        pw, games, snap_counts=snaps, injuries=injs,
+        pw, games, snap_counts=snaps, injuries=injs_live,
         config=NFLPropConfig(script_source="model", model_family="ensemble3"),
         pbp_player_game=pbp_p, pbp_team_game=pbp_t, ridge_ratings=rr,
         match_script_df=mscript_full, players_bio=players,
@@ -194,8 +203,8 @@ def export_upcoming_nfl(
 
     # Enrich upcoming player props with empirical Wed/Thu/Fri p_play + ESPN T-90m official inactives
     inj_lookup: dict[tuple[int, int, str], tuple[str, str]] = {}
-    if injs is not None and not injs.empty and "gsis_id" in injs.columns:
-        for ir in injs[injs["season"] >= max_season].itertuples(index=False):
+    if injs_live is not None and not injs_live.empty and "gsis_id" in injs_live.columns:
+        for ir in injs_live[injs_live["season"] >= max_season].itertuples(index=False):
             if pd.notna(ir.gsis_id) and pd.notna(ir.week):
                 inj_lookup[(int(ir.season), int(ir.week), str(ir.gsis_id))] = (
                     str(getattr(ir, "report_status", "") or ""),
@@ -226,14 +235,14 @@ def export_upcoming_nfl(
     generated_at = pd.Timestamp.now("UTC").isoformat()
     match_payload = {
         "generated_at": generated_at,
-        "model_version": "gridiron_match_v6_bu_wx_parity_market_free",
+        "model_version": "gridiron_match_v7_bu_wx_parity_market_free",
         "market_free": True,
         "n_games": len(match_records),
         "games": match_records,
     }
     prop_payload = {
         "generated_at": generated_at,
-        "model_version": "gridiron_props_v2.4_ensemble3_market_free",
+        "model_version": "gridiron_props_v2.6_ensemble3_market_free",
         "market_free": True,
         "n_games": int(up_games_raw["game_id"].nunique()) if not up_games_raw.empty else 0,
         "n_projections": len(prop_records),

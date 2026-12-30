@@ -459,9 +459,21 @@ def build_nfl_match_features(
 
             def _qb_info(tm_c: str, qid: str) -> tuple[float, float, float, int, str]:
                 cnt = tm_qb_counts[(sea, tm_c)]
-                # If upcoming game lacks explicit qb_id, fall back to team's season primary QB
+                outs = out_by_swt.get((sea, wk, tm_c), set())
+                # If upcoming game lacks explicit qb_id, use season primary QB UNLESS ruled Out/Doubtful
                 if not qid and cnt:
-                    qid = cnt.most_common(1)[0][0]
+                    prim_cand = cnt.most_common(1)[0][0]
+                    if prim_cand not in outs:
+                        qid = prim_cand
+                    else:
+                        # Primary QB is OUT/Doubtful -> check active depth chart QB2, else cold-start backup
+                        dc_qbs = [
+                            (rk_d, pid_d)
+                            for pid_d, rk_d, pu_d in _get_dc_starters(sea, wk, tm_c, r.gameday_dt)
+                            if pu_d == "QB" and pid_d not in outs and pid_d != prim_cand
+                        ]
+                        dc_qbs.sort(key=lambda x: x[0])
+                        qid = dc_qbs[0][1] if dc_qbs else f"__backup_qb_{tm_c}__"
                 n_q = len(qb_epa_hist[qid]) if qid else 0
                 if qid and qb_draft_pick:
                     dn = qb_draft_pick.get(qid, 260.0)

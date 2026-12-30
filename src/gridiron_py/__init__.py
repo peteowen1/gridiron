@@ -52,6 +52,7 @@ from .live import (
     append_nfl_shadow_slate_log,
     estimate_nfl_p_play,
     fetch_espn_nfl_scoreboard_and_inactives,
+    merge_espn_live_injuries,
 )
 from .match_model import (
     BU_MARGIN_FEATS,
@@ -245,6 +246,7 @@ __all__ = [
     "load_pbp_for_epv_wpa",
     "load_pbp_for_skill_models",
     "market_residual_regression",
+    "merge_espn_live_injuries",
     "negbin_crps",
     "negbin_over_prob",
     "normal_crps",

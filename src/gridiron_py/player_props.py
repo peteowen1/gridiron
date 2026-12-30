@@ -119,6 +119,11 @@ RUSH_EXTRA_COLS: tuple[str, ...] = (
     "tm_ol_xrapm_rush",
     "opp_f7_xrapm_rush",
     "ol_vs_f7_xrapm_rush",
+    "missing_team_carries_recent",
+    "missing_rb_cshare",
+    "reallocated_cshare",
+    "cshare_inj_boost",
+    "team_qb_is_backup",
 )
 
 # Clean scoped WR/TE/RB DARKO fast-role + slow-EB feature set for receiving_yards (v2.4)
@@ -801,6 +806,7 @@ def _extract_player_feature_dict(
     out_pids = out_by_swt.get((season, week, tm), set())
     miss_ts = 0.0
     miss_cr = 0.0
+    miss_rb_csh = 0.0
     for op in out_pids:
         if op == pid:
             continue
@@ -808,13 +814,24 @@ def _extract_player_feature_dict(
         if ost is not None and (day_ord - ost["last_ord"]) <= 35.0:
             miss_ts += ost["tsh_f"].get(0.0, 2.0)
             miss_cr += ost["car_f"].get(0.0, 2.0)
+            if ost.get("last_pos") == "RB" and ost.get("h_csh"):
+                miss_rb_csh += float(np.mean(ost["h_csh"][-2:]))
+    miss_rb_csh = min(0.75, miss_rb_csh)
 
     s_q, s_lim, s_dnp = self_inj.get((season, week, pid), (0.0, 0.0, 0.0))
 
     cnt = tm_qb_cnt[(season, tm)]
-    tqb = team_qb_id or (cnt.most_common(1)[0][0] if cnt else "")
-    tqb_epa = qb_epa_st[tqb].get(-0.07, 4.0) if tqb else -0.07
-    tqb_bk = 1.0 if (cnt and cnt.most_common(1)[0][1] >= 3 and tqb and tqb != cnt.most_common(1)[0][0]) else 0.0
+    prim_qb = cnt.most_common(1)[0][0] if cnt else ""
+    prim_qb_n = cnt.most_common(1)[0][1] if cnt else 0
+    if team_qb_id:
+        tqb = team_qb_id
+    elif prim_qb and prim_qb not in out_pids:
+        tqb = prim_qb
+    else:
+        # Primary QB ruled Out/Doubtful on upcoming fixture -> fall back to backup cold-start prior
+        tqb = f"__backup_qb_{tm}__" if prim_qb else ""
+    tqb_epa = qb_epa_st[tqb].get(-0.09 if tqb.startswith("__backup_qb_") else -0.07, 4.0) if tqb else -0.07
+    tqb_bk = 1.0 if (prim_qb_n >= 3 and tqb and tqb != prim_qb) else 0.0
 
     bd = bio_birth.get(pid)
     age_v = float((gameday_dt - bd).days / 365.25) if bd is not None else 25.5
@@ -888,6 +905,8 @@ def _extract_player_feature_dict(
     csh_def = 0.35 if pos == "RB" else 0.08
     csh_l2 = _mean_last_tm(h_csh, same_tm_idx, 2, csh_def)
     csh_l4 = _mean_last_tm(h_csh, same_tm_idx, 4, csh_def)
+    realloc_csh = float(np.clip(csh_l2, 0.0, 0.90)) / max(0.35, 1.0 - miss_rb_csh)
+    cshare_inj_boost = realloc_csh - float(np.clip(csh_l2, 0.0, 0.90))
     tm_rb_car = _mean_last((tm_rb_car_hist or {}).get(tm, []), 6, 22.0)
 
     dc_map = rb_dc_map or {}
@@ -1046,6 +1065,9 @@ def _extract_player_feature_dict(
         "tm_ol_xrapm_rush": ol_xr_rush,
         "opp_f7_xrapm_rush": f7_xr_rush,
         "ol_vs_f7_xrapm_rush": ol_xr_rush - f7_xr_rush,
+        "missing_rb_cshare": miss_rb_csh,
+        "reallocated_cshare": realloc_csh,
+        "cshare_inj_boost": cshare_inj_boost,
         # DARKO fast-role receiving features (v2.4)
         "tgt_last1": tgt_l1,
         "tgt_last2": tgt_l2,

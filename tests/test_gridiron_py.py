@@ -542,3 +542,84 @@ def test_sgp_copula_positive_negative_correlation_and_symmetry() -> None:
     # 3-leg correlated stack (QB_py + WR1_rcy + WR1_rec) must dramatically beat 0.125 indep
     tri = cop.price_joint_prob([0.50, 0.50, 0.50], ["QB_py", "WR1_rcy", "WR1_rec"], ["BUF", "BUF", "BUF"], n_mc=12_000)
     assert tri["p_joint"] > 0.20 and tri["corr_multiplier"] > 1.60
+
+
+def test_live_espn_injury_injection_and_backup_qb_swap() -> None:
+    from gridiron_py import build_nfl_match_features, merge_espn_live_injuries
+
+    today = pd.Timestamp.now().normalize()
+    g = pd.DataFrame([
+        {
+            "game_id": "2026_15_BUF_KC", "season": 2026, "week": 15, "game_type": "REG",
+            "gameday": (today - pd.Timedelta(days=14)).strftime("%Y-%m-%d"), "gametime": "13:00",
+            "home_team": "KC", "away_team": "BUF", "home_score": 28.0, "away_score": 21.0,
+            "home_qb_id": "QB_STARTER", "away_qb_id": "QB_BUF", "home_rest": 7, "away_rest": 7,
+            "location": "Home", "div_game": 0, "roof": "outdoors", "temp": 55.0, "wind": 5.0,
+            "spread_line": 3.0, "total_line": 46.0, "home_moneyline": -150, "away_moneyline": 130,
+            "home_spread_odds": -110, "away_spread_odds": -110, "over_odds": -110, "under_odds": -110,
+        },
+        {
+            "game_id": "2026_16_LAC_KC", "season": 2026, "week": 16, "game_type": "REG",
+            "gameday": (today - pd.Timedelta(days=7)).strftime("%Y-%m-%d"), "gametime": "13:00",
+            "home_team": "KC", "away_team": "LAC", "home_score": 24.0, "away_score": 17.0,
+            "home_qb_id": "QB_STARTER", "away_qb_id": "QB_LAC", "home_rest": 7, "away_rest": 7,
+            "location": "Home", "div_game": 1, "roof": "outdoors", "temp": 55.0, "wind": 5.0,
+            "spread_line": 3.0, "total_line": 45.0, "home_moneyline": -150, "away_moneyline": 130,
+            "home_spread_odds": -110, "away_spread_odds": -110, "over_odds": -110, "under_odds": -110,
+        },
+        {
+            "game_id": "2026_17_DEN_KC", "season": 2026, "week": 17, "game_type": "REG",
+            "gameday": (today - pd.Timedelta(days=2)).strftime("%Y-%m-%d"), "gametime": "13:00",
+            "home_team": "KC", "away_team": "DEN", "home_score": 27.0, "away_score": 17.0,
+            "home_qb_id": "QB_STARTER", "away_qb_id": "QB_DEN", "home_rest": 7, "away_rest": 7,
+            "location": "Home", "div_game": 1, "roof": "outdoors", "temp": 55.0, "wind": 5.0,
+            "spread_line": 3.0, "total_line": 44.0, "home_moneyline": -150, "away_moneyline": 130,
+            "home_spread_odds": -110, "away_spread_odds": -110, "over_odds": -110, "under_odds": -110,
+        },
+        {
+            "game_id": "2026_18_LV_KC", "season": 2026, "week": 18, "game_type": "REG",
+            "gameday": (today + pd.Timedelta(days=3)).strftime("%Y-%m-%d"), "gametime": "13:00",
+            "home_team": "KC", "away_team": "LV", "home_score": np.nan, "away_score": np.nan,
+            "home_qb_id": None, "away_qb_id": "QB_LV", "home_rest": 7, "away_rest": 7,
+            "location": "Home", "div_game": 1, "roof": "outdoors", "temp": 55.0, "wind": 5.0,
+            "spread_line": 3.0, "total_line": 43.0, "home_moneyline": -150, "away_moneyline": 130,
+            "home_spread_odds": -110, "away_spread_odds": -110, "over_odds": -110, "under_odds": -110,
+        },
+    ])
+    bio = pd.DataFrame([
+        {"gsis_id": "QB_STARTER", "display_name": "Patrick Mahomes", "latest_team": "KC", "draft_pick": 10.0},
+        {"gsis_id": "QB_BACKUP", "display_name": "Carson Wentz", "latest_team": "KC", "draft_pick": 2.0},
+    ])
+    espn_live = {
+        "games": {},
+        "injuries_by_team": {"KC": {"patrick mahomes": "Out"}},
+        "inactives_by_team": {"KC": {"patrick mahomes"}},
+    }
+    injs_merged = merge_espn_live_injuries(None, espn_live, g[g["home_score"].isna()], players_bio=bio)
+    assert len(injs_merged) == 1
+    assert injs_merged.iloc[0]["gsis_id"] == "QB_STARTER"
+    assert injs_merged.iloc[0]["report_status"] == "Out"
+
+    mdf_healthy = build_nfl_match_features(g, injuries=None, players_bio=bio, min_season=2026, include_upcoming=True)
+    mdf_out = build_nfl_match_features(g, injuries=injs_merged, players_bio=bio, min_season=2026, include_upcoming=True)
+    # When home primary QB is ruled Out via live ESPN injuries, backup_qb_diff = -(h_bk - a_bk) flips to -1.0!
+    assert float(mdf_healthy.iloc[-1]["backup_qb_diff"]) == 0.0
+    assert float(mdf_out.iloc[-1]["backup_qb_diff"]) == -1.0
+
+
+def test_shadow_clv_alt_line_side_inference() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "grade_nfl_shadow_clv",
+        r"C:\dev\gridironverse\scripts\grade_nfl_shadow_clv.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod._infer_side("", "Xavier Worthy 25+ Yards", "receiving_yards") == "over"
+    assert mod._infer_side("", "Jaxon Smith-Njigba 6+ Receptions", "receptions") == "over"
+    assert mod._infer_side("", "Under 68.5", "receiving_yards") == "under"
+    assert mod._infer_side("", "Emmett Johnson", "anytime_td") == "yes"
+    assert mod._infer_side("", "Bijan Robinson & Falcons Win", "td_match_double") == "yes"
