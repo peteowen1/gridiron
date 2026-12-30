@@ -38,8 +38,11 @@ if ($FullRatings -or $isWed) {
     Invoke-Step "Rebuild all-position skill, coach & referee ratings" @("$repoDir\scripts\build_skill_ratings.py")
 }
 
-# 3) Export live upcoming Match v6 + Props v2.4 JSONs + append shadow_slate_log.jsonl
+# 3) Export live upcoming Match v7 + Props v2.5 JSONs + append shadow_slate_log.jsonl
 Invoke-Step "Export upcoming NFL matches, props & shadow log" @("$repoDir\scripts\export_upcoming.py", "--live-weather")
+
+# 3b) Rebuild 10,000-sim Playoff Futures + Scheme/4th-Down/Return/Penalty/QB-Pocket parquets (~12s)
+Invoke-Step "Build advanced NFL models & 10k-sim playoff futures" @("$repoDir\scripts\build_advanced_models.py")
 
 # 4) Export compact Snappy R2 parquets & upload to inthegame-data/nfl/ (when CF token is set)
 if ($env:CLOUDFLARE_API_TOKEN) {

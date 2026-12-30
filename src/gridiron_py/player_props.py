@@ -147,6 +147,50 @@ REC_YARDS_COLS: tuple[str, ...] = (
     "pos_is_wr", "pos_is_te", "pos_is_rb",
 )
 
+# Clean scoped WR/TE/RB DARKO target/catch-rate role feature set for receptions (v2.5)
+RECEPTIONS_COLS: tuple[str, ...] = (
+    "receptions_fast", "receptions_slow",
+    "receiving_yards_fast", "receiving_yards_slow",
+    "tshare_ewma_fast", "tshare_ewma_slow",
+    "wopr_ewma", "air_yards_share_ewma",
+    "snap_ewma_fast", "snap_ewma_slow",
+    "snap_last1", "snap_last2",
+    "tgt_last1", "tgt_last2", "tgt_last3",
+    "tgt_ewma_fast", "tgt_ewma_slow",
+    "rec_last3", "rcy_last3",
+    "role_surge_targets", "role_surge_tshare",
+    "exp_targets_share", "exp_rec_vol",
+    "catch_rate_ewma", "rec_adot_ewma", "deep_tgt_ewma", "yac_per_rec_ewma",
+    "ngs_sep_ewma", "rz_targets_ewma",
+    "missing_team_tshare_recent",
+    "team_qb_epa", "team_qb_is_backup",
+    "tm_proe_ewma", "tm_plays_ewma", "opp_plays_ewma",
+    "opp_rec_allow", "opp_ridge_pass_def", "opp_ridge_pts_def",
+    "script_total", "script_team_spread",
+    "is_home", "is_dome", "wind_cap20", "outdoor_cold", "rest_diff",
+    "player_age", "years_exp", "draft_pedigree", "n_prev_log",
+    "self_questionable", "self_limited", "self_dnp",
+    "pos_is_wr", "pos_is_te", "pos_is_rb",
+)
+
+# Clean scoped QB-only Red-Zone / Team-TD feature set for passing_tds (v2.5)
+PASS_TDS_COLS: tuple[str, ...] = (
+    "passing_tds_fast", "passing_tds_slow",
+    "passing_yards_fast", "passing_yards_slow",
+    "att_ewma_fast", "att_ewma_slow",
+    "att_clean_fast", "att_clean_slow",
+    "py_clean_fast", "py_clean_slow",
+    "att_last3", "py_last3", "exp_py_vol",
+    "ypa_ewma", "pass_epa_att_ewma", "cpoe_ewma", "ngs_ttt_ewma",
+    "rz_pass_att_ewma", "tm_rz_trips_ewma", "team_exp_tds",
+    "tm_proe_ewma", "tm_plays_ewma", "opp_plays_ewma",
+    "opp_def_sack_ewma", "opp_pass_td_allow", "opp_ridge_pass_def", "opp_ridge_pts_def",
+    "script_total", "script_team_pts", "script_team_spread",
+    "is_home", "is_dome", "wind_cap20", "outdoor_cold", "rest_diff",
+    "player_age", "years_exp", "draft_pedigree", "n_prev_log",
+    "self_questionable", "self_limited", "self_dnp",
+)
+
 # Clean scoped Red-Zone / Goal-Line / Role feature set for anytime_td (v2.4)
 ANYTIME_TD_COLS: tuple[str, ...] = (
     "anytime_td_fast", "anytime_td_slow",
@@ -530,8 +574,12 @@ def _prop_filter(df: pd.DataFrame, prop: str) -> pd.DataFrame:
 def _prop_feature_cols(prop: str) -> tuple[str, ...]:
     if prop == "passing_yards":
         return PASS_YARDS_COLS
+    if prop == "passing_tds":
+        return PASS_TDS_COLS
     if prop == "receiving_yards":
         return REC_YARDS_COLS
+    if prop == "receptions":
+        return RECEPTIONS_COLS
     if prop == "anytime_td":
         return ANYTIME_TD_COLS
     if prop == "rushing_yards":
@@ -542,8 +590,12 @@ def _prop_feature_cols(prop: str) -> tuple[str, ...]:
 def _prop_feature_matrix(df: pd.DataFrame, prop: str) -> np.ndarray:
     if prop == "passing_yards":
         return df[list(PASS_YARDS_COLS)].to_numpy(dtype=np.float64)
+    if prop == "passing_tds":
+        return df[list(PASS_TDS_COLS)].to_numpy(dtype=np.float64)
     if prop == "receiving_yards":
         return df[list(REC_YARDS_COLS)].to_numpy(dtype=np.float64)
+    if prop == "receptions":
+        return df[list(RECEPTIONS_COLS)].to_numpy(dtype=np.float64)
     if prop == "anytime_td":
         return df[list(ANYTIME_TD_COLS)].to_numpy(dtype=np.float64)
     opp_col = {
@@ -1008,6 +1060,7 @@ def _extract_player_feature_dict(
         "role_surge_tshare": role_surge_tsh,
         "exp_targets_share": exp_tgt_share,
         "exp_rcy_vol": exp_rcy_vol,
+        "exp_rec_vol": exp_tgt_share * float(np.clip(catch_r, 0.40, 0.90)),
     }
 
 
@@ -1709,7 +1762,7 @@ def fit_nfl_player_prop_models(
                 sub = fg_qbs
 
         is_py = (prop == "passing_yards")
-        alpha_use = 80.0 if is_py else cfg.ridge_alpha
+        alpha_use = 80.0 if prop in ("passing_yards", "passing_tds") else cfg.ridge_alpha
         cb_depth = 4 if is_py else 5
         cb_l2 = 18.0 if is_py else 12.0
 

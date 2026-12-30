@@ -433,3 +433,79 @@ def test_real_nflverse_e2e_oos() -> None:
     # Proper Gamma / NegBin / Heteroscedastic Student-t distributions must beat homoscedastic Normal CRPS on skewed/count props!
     skew_cnt = ev[ev["prop"].isin(["passing_tds", "rushing_yards", "receiving_yards", "receptions"])]
     assert (skew_cnt["crps_gain"] < 0.0).all(), f"Expected proper distributions to beat homoscedastic Normal CRPS:\n{skew_cnt}"
+
+
+def test_nfl_season_simulator_invariants() -> None:
+    from gridiron_py.simulator import NFL_DIVISIONS, simulate_nfl_season_and_playoffs
+
+    teams = sorted(NFL_DIVISIONS.keys())
+    # Build a balanced synthetic 17-week schedule (half completed, half upcoming)
+    rows = []
+    for wk in range(1, 17):
+        order = teams[(wk * 3) % 32 :] + teams[: (wk * 3) % 32]
+        for i in range(0, 32, 2):
+            ht, at = order[i], order[i + 1]
+            done = wk <= 8
+            rows.append({
+                "game_id": f"2026_{wk:02d}_{at}_{ht}",
+                "season": 2026,
+                "week": wk,
+                "game_type": "REG",
+                "home_team": ht,
+                "away_team": at,
+                "home_score": 24.0 if done else np.nan,
+                "away_score": 17.0 if done else np.nan,
+            })
+    sched = pd.DataFrame(rows)
+    ratings = {t: 0.0 for t in teams}
+    ratings["BUF"] = 6.5
+    ratings["NYJ"] = -6.5
+
+    fut = simulate_nfl_season_and_playoffs(sched, ratings, n_sims=2_000, seed=42)
+    assert len(fut) == 32
+    assert abs(float(fut["win_sb_pct"].sum()) - 100.0) <= 1.2
+    assert abs(float(fut[fut["conference"] == "AFC"]["win_conf_pct"].sum()) - 100.0) <= 1.2
+    assert abs(float(fut[fut["conference"] == "NFC"]["win_conf_pct"].sum()) - 100.0) <= 1.2
+    assert abs(float(fut["make_playoffs_pct"].sum()) - 1400.0) <= 2.5
+    for _, grp in fut.groupby("division"):
+        assert abs(float(grp["win_div_pct"].sum()) - 100.0) <= 0.8
+    buf_sb = float(fut.loc[fut["team"] == "BUF", "win_sb_pct"].iloc[0])
+    nyj_sb = float(fut.loc[fut["team"] == "NYJ", "win_sb_pct"].iloc[0])
+    assert buf_sb > nyj_sb + 5.0
+
+
+def test_fourth_down_wp_surface_monotonicity() -> None:
+    from gridiron_py.fourth_down_and_returns import _approx_wp_from_state
+
+    # Monotonic in score differential
+    sds = np.array([-14.0, -7.0, 0.0, 7.0, 14.0])
+    wp_sd = _approx_wp_from_state(sds, np.full(5, 900.0), np.full(5, 50.0), np.ones(5), np.full(5, 10.0), np.ones(5))
+    assert np.all(np.diff(wp_sd) > 0.0)
+    assert np.all((wp_sd > 0.0) & (wp_sd < 1.0))
+
+    # Monotonic in field position (closer to opponent end zone = higher WP when possessing)
+    yls = np.array([90.0, 70.0, 50.0, 30.0, 10.0])
+    wp_yl = _approx_wp_from_state(np.zeros(5), np.full(5, 900.0), yls, np.ones(5), np.full(5, 10.0), np.ones(5))
+    assert np.all(np.diff(wp_yl) > 0.0)
+
+
+def test_match_v7_draft_capital_prior_and_props_v25_cols() -> None:
+    from gridiron_py import PASS_TDS_COLS, RECEPTIONS_COLS, build_nfl_match_features
+
+    assert "exp_rec_vol" in RECEPTIONS_COLS
+    assert "rz_pass_att_ewma" in PASS_TDS_COLS
+    # Synthetic 1-game check: #1 pick rookie QB must get higher cold-start qb_epa than UDFA rookie QB
+    g = pd.DataFrame([{
+        "game_id": "2026_01_NYJ_CHI", "season": 2026, "week": 1, "game_type": "REG",
+        "gameday": "2026-09-10", "gametime": "13:00", "home_team": "CHI", "away_team": "NYJ",
+        "home_score": 21.0, "away_score": 14.0, "home_qb_id": "QB_PICK1", "away_qb_id": "QB_UDFA",
+        "home_rest": 7, "away_rest": 7, "location": "Home", "div_game": 0, "roof": "outdoors", "temp": 70.0, "wind": 5.0,
+        "spread_line": 3.0, "total_line": 44.0, "home_moneyline": -150, "away_moneyline": 130,
+        "home_spread_odds": -110, "away_spread_odds": -110, "over_odds": -110, "under_odds": -110,
+    }])
+    bio = pd.DataFrame([
+        {"gsis_id": "QB_PICK1", "draft_pick": 1.0},
+        {"gsis_id": "QB_UDFA", "draft_pick": 300.0},
+    ])
+    mdf = build_nfl_match_features(g, players_bio=bio, min_season=2026)
+    assert float(mdf["qb_epa_diff"].iloc[0]) > 0.05

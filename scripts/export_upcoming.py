@@ -76,11 +76,12 @@ def export_upcoming_nfl(
         "games": {}, "inactives_by_team": {}, "injuries_by_team": {}
     }
 
-    # 1) Build match features including upcoming unplayed games (Match v6 + Open-Meteo Forecast Parity)
+    # 1) Build match features including upcoming unplayed games (Match v7 + Draft-Capital QB Prior + Open-Meteo Forecast Parity)
     mdf_all = build_nfl_match_features(
         games, player_week=pw, pbp_team_game=pbp_t,
         injuries=injs, snap_counts=snaps, xrapm_asof=xrapm_asof,
-        depth_charts=dcharts, forecast_weather=fc_wx, min_season=2018, include_upcoming=True,
+        depth_charts=dcharts, forecast_weather=fc_wx, players_bio=players,
+        min_season=2018, include_upcoming=True,
     )
     comp = mdf_all[mdf_all["actual_margin"].notna()].copy()
     max_season = int(comp["season"].max())
