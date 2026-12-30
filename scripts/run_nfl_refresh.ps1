@@ -29,8 +29,8 @@ function Invoke-Step {
     }
 }
 
-# 1) Refresh latest nflverse season parquets & PBP aggregates
-Invoke-Step "Sync latest nflverse data" @("-c", "from gridiron_py.ingest import sync_nflverse_data; sync_nflverse_data(seasons=(2026,), refresh_latest=True)")
+# 1) Refresh latest nflverse season parquets & rebuild PBP aggregates (preserves 2018-2025 cache)
+Invoke-Step "Sync latest nflverse data & PBP aggregates" @("-c", "from gridiron_py.ingest import sync_nflverse_data, distill_pbp_aggregates; sync_nflverse_data(refresh_latest=True); distill_pbp_aggregates()")
 
 # 2) Post-MNF full rebuild of skill/coach/referee ratings (Wednesday or explicit -FullRatings)
 $isWed = ((Get-Date).DayOfWeek -eq [System.DayOfWeek]::Wednesday)

@@ -48,17 +48,28 @@ def sync_nflverse_data(
     cache_dir: pathlib.Path = NFL_CACHE_DIR,
     *,
     force: bool = False,
+    refresh_latest: bool = False,
     include_pbp: bool = True,
     include_extras: bool = True,
 ) -> dict[str, pathlib.Path]:
-    """Download games, weekly player stats, snap counts, injuries, players, NGS, depth charts, and PBP."""
+    """Download games, weekly player stats, snap counts, injuries, players, NGS, depth charts, and PBP.
+
+    When ``refresh_latest=True``, re-downloads ``games.parquet``, ``players.parquet``, ``ngs_*``,
+    and the most recent season in ``seasons`` while preserving cached historical season parquets
+    and rebuilding all multi-season combined tables.
+    """
     out: dict[str, pathlib.Path] = {}
     seasons_list = sorted({int(s) for s in seasons})
+    latest_season = max(seasons_list) if seasons_list else max(DEFAULT_SEASONS)
+    force_global = bool(force or refresh_latest)
+
+    def _force_yr(yr: int) -> bool:
+        return bool(force or (refresh_latest and yr == latest_season))
 
     g_path = _download_parquet(
         f"{NFLVERSE_BASE}/schedules/games.parquet",
         cache_dir / "games.parquet",
-        force=force,
+        force=force_global,
     )
     if g_path:
         out["games"] = g_path
@@ -69,7 +80,7 @@ def sync_nflverse_data(
         p = _download_parquet(
             f"{NFLVERSE_BASE}/stats_player/stats_player_week_{yr}.parquet",
             cache_dir / f"stats_player_week_{yr}.parquet",
-            force=force,
+            force=_force_yr(yr),
         )
         if p is not None:
             ps_frames.append(pd.read_parquet(p))
@@ -85,13 +96,13 @@ def sync_nflverse_data(
         p = _download_parquet(
             f"{NFLVERSE_BASE}/snap_counts/snap_counts_new_{yr}.parquet",
             cache_dir / f"snap_counts_{yr}.parquet",
-            force=force,
+            force=_force_yr(yr),
         )
         if p is None:
             p = _download_parquet(
                 f"{NFLVERSE_BASE}/snap_counts/snap_counts_{yr}.parquet",
                 cache_dir / f"snap_counts_{yr}.parquet",
-                force=force,
+                force=_force_yr(yr),
             )
         if p is not None:
             sc_frames.append(pd.read_parquet(p))
@@ -107,7 +118,7 @@ def sync_nflverse_data(
         p = _download_parquet(
             f"{NFLVERSE_BASE}/injuries/injuries_{yr}.parquet",
             cache_dir / f"injuries_{yr}.parquet",
-            force=force,
+            force=_force_yr(yr),
         )
         if p is not None:
             inj_frames.append(pd.read_parquet(p))
@@ -121,7 +132,7 @@ def sync_nflverse_data(
         pl_path = _download_parquet(
             f"{NFLVERSE_BASE}/players/players.parquet",
             cache_dir / "players.parquet",
-            force=force,
+            force=force_global,
         )
         if pl_path:
             out["players"] = pl_path
@@ -130,7 +141,7 @@ def sync_nflverse_data(
             np_path = _download_parquet(
                 f"{NFLVERSE_BASE}/nextgen_stats/ngs_{kind}.parquet",
                 cache_dir / f"ngs_{kind}.parquet",
-                force=force,
+                force=force_global,
             )
             if np_path:
                 out[f"ngs_{kind}"] = np_path
@@ -140,7 +151,7 @@ def sync_nflverse_data(
             p = _download_parquet(
                 f"{NFLVERSE_BASE}/depth_charts/depth_charts_{yr}.parquet",
                 cache_dir / f"depth_charts_{yr}.parquet",
-                force=force,
+                force=_force_yr(yr),
             )
             if p is not None:
                 dc_frames.append(pd.read_parquet(p))
@@ -156,7 +167,7 @@ def sync_nflverse_data(
             p = _download_parquet(
                 f"{NFLVERSE_BASE}/pbp/play_by_play_{yr}.parquet",
                 cache_dir / f"play_by_play_{yr}.parquet",
-                force=force,
+                force=_force_yr(yr),
                 timeout=120,
             )
             if p is not None:
@@ -169,7 +180,7 @@ def sync_nflverse_data(
             p = _download_parquet(
                 f"{NFLVERSE_BASE}/pbp_participation/pbp_participation_{yr}.parquet",
                 cache_dir / f"pbp_participation_{yr}.parquet",
-                force=force,
+                force=_force_yr(yr),
                 timeout=90,
             )
             if p is not None:
