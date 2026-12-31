@@ -781,3 +781,30 @@ def test_weibull_sgp_parity_and_feature_cache(tmp_path) -> None:
     d2, hit2 = load_or_build_table("unit_tbl", fp2, _build, cache_dir=tmp_path)
     assert (not hit1) and hit2 and calls["n"] == 1
     assert np.allclose(d1["b"].to_numpy(), d2["b"].to_numpy())
+
+    # 4. Season-boundary checkpoint preserves bit-exact parity across seasons
+    from gridiron_py import build_nfl_match_features
+    g_2s = pd.DataFrame([
+        {
+            "game_id": "2025_01_NYJ_BUF", "season": 2025, "week": 1, "game_type": "REG",
+            "gameday": "2025-09-07", "gametime": "13:00", "home_team": "BUF", "away_team": "NYJ",
+            "home_score": 28.0, "away_score": 14.0, "home_qb_id": "QB_A", "away_qb_id": "QB_B",
+            "home_rest": 7, "away_rest": 7, "location": "Home", "div_game": 1, "roof": "outdoors", "temp": 68.0, "wind": 6.0,
+            "spread_line": 6.5, "total_line": 44.5, "home_moneyline": -250, "away_moneyline": 210,
+            "home_spread_odds": -110, "away_spread_odds": -110, "over_odds": -110, "under_odds": -110,
+        },
+        {
+            "game_id": "2026_01_NYJ_BUF", "season": 2026, "week": 1, "game_type": "REG",
+            "gameday": "2026-09-06", "gametime": "13:00", "home_team": "BUF", "away_team": "NYJ",
+            "home_score": 24.0, "away_score": 20.0, "home_qb_id": "QB_A", "away_qb_id": "QB_B",
+            "home_rest": 7, "away_rest": 7, "location": "Home", "div_game": 1, "roof": "outdoors", "temp": 70.0, "wind": 5.0,
+            "spread_line": 4.5, "total_line": 45.5, "home_moneyline": -200, "away_moneyline": 170,
+            "home_spread_odds": -110, "away_spread_odds": -110, "over_odds": -110, "under_odds": -110,
+        },
+    ])
+    m_plain = build_nfl_match_features(g_2s, min_season=2025)
+    m_cold = build_nfl_match_features(g_2s, min_season=2025, checkpoint_cache_dir=tmp_path)
+    m_warm = build_nfl_match_features(g_2s, min_season=2025, checkpoint_cache_dir=tmp_path)
+    for col in ("ridge_mgn_pure_slow", "qb_epa_diff", "ridge_total_slow", "qb_unc_sum"):
+        assert np.allclose(m_plain[col].to_numpy(), m_cold[col].to_numpy(), atol=1e-12)
+        assert np.allclose(m_plain[col].to_numpy(), m_warm[col].to_numpy(), atol=1e-12)

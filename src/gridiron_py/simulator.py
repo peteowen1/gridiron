@@ -548,7 +548,6 @@ def compute_causal_playoff_leverage(
         reg["h_ridge_mgn_slow"] = 0.0
         reg["a_ridge_mgn_slow"] = 0.0
 
-    rng = np.random.default_rng(seed)
     sim_i = np.arange(n_sims)
 
     def _conf_flags(
@@ -600,6 +599,7 @@ def compute_causal_playoff_leverage(
 
     for sea, sgrp in reg.groupby("season"):
         sea_i = int(sea)
+        rng = np.random.default_rng(int(seed) + sea_i)
         if len(sgrp) < 120:
             continue
         n_wc = 3 if sea_i >= 2020 else 2
