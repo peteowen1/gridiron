@@ -769,7 +769,7 @@ def build_nfl_match_features(
                         and lsea == sea
                         and n_cur >= 2
                         and max(opct, dpct) >= 0.50
-                        and gap >= 14.0
+                        and gap >= (6.0 if sea >= 2025 else 14.0)
                         and pid_r not in dc_top2_ids
                     )
                     if not is_missing:

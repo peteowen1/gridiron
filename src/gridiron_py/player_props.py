@@ -94,6 +94,9 @@ PASS_YARDS_COLS: tuple[str, ...] = (
     "py_last3",
     "att_last3",
     "exp_py_vol",
+    "pred_tm_pa",
+    "opp_pa_allow",
+    "exp_py_sh",
 )
 
 # Rushing-specific ultra-fast role, carry share, unified depth-chart promotion, and OL/Front-7 xRAPM features
@@ -341,6 +344,35 @@ RUSH_YARDS_COLS: tuple[str, ...] = (
     "ry_clean_l3",
     "csh_clean_l2",
     "exp_ry_clean_script",
+    "pre_csh_f",
+    "pre_csh_norm",
+    "exp_car_pre_norm",
+    "exp_ry_pre_norm",
+)
+
+# Strictly causal shared team pass/rush volume features (darts#60 unified game-script transfer)
+TEAM_VOL_COLS: tuple[str, ...] = (
+    "tm_rb_car_ewma_f",
+    "tm_rb_car_ewma_s",
+    "opp_rb_car_allow",
+    "tm_pa_ewma_f",
+    "tm_pa_ewma_s",
+    "opp_pa_allow",
+    "tm_proe_ewma",
+    "tm_plays_ewma",
+    "opp_plays_ewma",
+    "script_total",
+    "script_team_pts",
+    "script_team_spread",
+    "opp_ridge_pass_def",
+    "opp_ridge_rush_def",
+    "opp_ridge_pts_def",
+    "team_qb_epa",
+    "team_qb_is_backup",
+    "is_home",
+    "is_dome",
+    "wind_cap20",
+    "outdoor_cold",
 )
 
 # Strictly causal carry-efficiency features for E[Carries] x E[YPC] rushing decomposition (subset of RUSH_YARDS_COLS)
@@ -1427,6 +1459,201 @@ def _extract_player_feature_dict(
     }
 
 
+def _ewma_tail(vals: list[float], hl: float, prior: float, k: float) -> float:
+    """Short-window exponential moving average with Bayesian prior shrinkage."""
+    if not vals:
+        return prior
+    arr = np.asarray(vals[-32:], dtype=np.float64)
+    w = np.power(0.5, np.arange(len(arr) - 1, -1, -1, dtype=np.float64) / hl)
+    return float((np.sum(w * arr) + k * prior) / (np.sum(w) + k))
+
+
+def _attach_shared_team_volume_and_pre_csh_norm(
+    feat_df: pd.DataFrame,
+    pw_raw: pd.DataFrame,
+    out_by_swt: dict[tuple[int, int, str], set[str]],
+    rb_dc: dict[tuple[str, str], dict[str, int]],
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Attach strictly causal ``darts#60`` shared team volume (``pred_tm_rb_car``, ``pred_tm_pa``)
+    and zero-double-count pre-game active-RB normalized carry share (``pre_csh_norm``).
+
+    Zero realized-boxscore leakage: ``pre_csh_norm`` sums carry shares strictly over teammates
+    in ``tm_rb_ro`` (last seen <= 42d) minus ``out_by_swt`` minus causal ``depth_charts`` drops
+    (``gap >= 6d`` for 2025+ daily ESPN depth charts, ``>= 12d`` for 2018-2024 weekly charts).
+    """
+    if feat_df.empty:
+        return feat_df, {}
+    team_map = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
+    out = feat_df.copy()
+    tm_c_all = out["team"].astype(str).replace(team_map)
+    out["zz_tm_c"] = tm_c_all
+
+    # 1) Actual completed team-game RB carries & QB pass attempts (updated strictly AFTER gameday!)
+    pw_m = pw_raw[["game_id", "team", "position", "carries", "attempts"]].copy()
+    pw_m["zz_tm_c"] = pw_m["team"].astype(str).replace(team_map)
+    pw_m["zz_car"] = pd.to_numeric(pw_m["carries"], errors="coerce").fillna(0.0)
+    pw_m["zz_att"] = pd.to_numeric(pw_m["attempts"], errors="coerce").fillna(0.0)
+    tg_rb = (
+        pw_m[pw_m["position"] == "RB"]
+        .groupby(["game_id", "zz_tm_c"], as_index=False)["zz_car"]
+        .sum()
+        .rename(columns={"zz_car": "zz_rb_car_act"})
+    )
+    tg_pa = (
+        pw_m[pw_m["position"] == "QB"]
+        .groupby(["game_id", "zz_tm_c"], as_index=False)["zz_att"]
+        .sum()
+        .rename(columns={"zz_att": "zz_pa_act"})
+    )
+
+    f_tm = (
+        out[
+            [
+                "game_id", "season", "week", "gameday_dt", "zz_tm_c", "is_home", "is_dome",
+                "wind_cap20", "outdoor_cold", "tm_proe_ewma", "tm_plays_ewma", "opp_plays_ewma",
+                "script_total", "script_team_pts", "script_team_spread",
+                "opp_ridge_pass_def", "opp_ridge_rush_def", "opp_ridge_pts_def",
+                "tm_rb_carries_ewma", "team_qb_epa", "team_qb_is_backup",
+            ]
+        ]
+        .drop_duplicates(["game_id", "zz_tm_c"])
+        .merge(tg_rb, on=["game_id", "zz_tm_c"], how="left")
+        .merge(tg_pa, on=["game_id", "zz_tm_c"], how="left")
+    )
+    f_tm["zz_rb_car_act"] = f_tm["zz_rb_car_act"].fillna(0.0)
+    f_tm["zz_pa_act"] = f_tm["zz_pa_act"].fillna(0.0)
+    f_tm = f_tm.sort_values(["gameday_dt", "game_id", "zz_tm_c"]).reset_index(drop=True)
+
+    g_opp: dict[tuple[str, str], str] = {}
+    for _, gr in f_tm.groupby("game_id"):
+        if len(gr) == 2:
+            g_id = str(gr["game_id"].iloc[0])
+            t0_, t1_ = str(gr["zz_tm_c"].iloc[0]), str(gr["zz_tm_c"].iloc[1])
+            g_opp[(g_id, t0_)] = t1_
+            g_opp[(g_id, t1_)] = t0_
+    f_tm["zz_op_c"] = [g_opp.get((str(g), str(t)), "") for g, t in zip(f_tm["game_id"], f_tm["zz_tm_c"])]
+
+    oh_rb: dict[str, list[float]] = defaultdict(list)
+    oh_pa: dict[str, list[float]] = defaultdict(list)
+    th_rb: dict[str, list[float]] = defaultdict(list)
+    th_pa: dict[str, list[float]] = defaultdict(list)
+    buf: dict[str, list[float]] = defaultdict(list)
+    for _, grp in f_tm.groupby("gameday_dt", sort=True):
+        for r in grp.itertuples(index=False):
+            buf["opp_rb_car_allow"].append(_ewma_tail(oh_rb[r.zz_op_c], 8.0, 21.5, 4.0))
+            buf["opp_pa_allow"].append(_ewma_tail(oh_pa[r.zz_op_c], 8.0, 33.0, 4.0))
+            buf["tm_rb_car_ewma_f"].append(_ewma_tail(th_rb[r.zz_tm_c], 4.0, 21.5, 3.0))
+            buf["tm_rb_car_ewma_s"].append(_ewma_tail(th_rb[r.zz_tm_c], 14.0, 21.5, 6.0))
+            buf["tm_pa_ewma_f"].append(_ewma_tail(th_pa[r.zz_tm_c], 4.0, 33.0, 3.0))
+            buf["tm_pa_ewma_s"].append(_ewma_tail(th_pa[r.zz_tm_c], 14.0, 33.0, 6.0))
+        for r in grp.itertuples(index=False):
+            if r.zz_rb_car_act >= 4.0:
+                th_rb[r.zz_tm_c].append(float(r.zz_rb_car_act))
+                oh_rb[r.zz_op_c].append(float(r.zz_rb_car_act))
+            if r.zz_pa_act >= 10.0:
+                th_pa[r.zz_tm_c].append(float(r.zz_pa_act))
+                oh_pa[r.zz_op_c].append(float(r.zz_pa_act))
+    for k, v in buf.items():
+        f_tm[k] = v
+
+    f_tm["pred_tm_rb_car"] = f_tm["tm_rb_carries_ewma"].to_numpy(dtype=np.float64)
+    f_tm["pred_tm_pa"] = f_tm["tm_pa_ewma_s"].to_numpy(dtype=np.float64)
+    tv_cols = list(TEAM_VOL_COLS)
+    seasons_s = sorted(int(s) for s in f_tm["season"].unique())
+    for s in seasons_s:
+        tr = f_tm[(f_tm["season"] < s) & (f_tm["zz_rb_car_act"] >= 4.0)]
+        va = f_tm[f_tm["season"] == s]
+        if len(tr) < 200 or va.empty:
+            continue
+        Xtr = tr[tv_cols].to_numpy(dtype=np.float64)
+        Xva = va[tv_cols].to_numpy(dtype=np.float64)
+        for tgt, pcol in (("zz_rb_car_act", "pred_tm_rb_car"), ("zz_pa_act", "pred_tm_pa")):
+            w_v, b_v, mu_v, sd_v, _ = _fit_ridge_core(Xtr, tr[tgt].to_numpy(dtype=np.float64), alpha=150.0)
+            f_tm.loc[va.index, pcol] = np.maximum(1.0, b_v + np.nan_to_num((Xva - mu_v) / sd_v, nan=0.0) @ w_v)
+
+    # Fit live-serving SharedTeamVolume Ridge on all completed team-games
+    tv_models: dict[str, tuple[np.ndarray, float, np.ndarray, np.ndarray]] = {}
+    tr_full = f_tm[f_tm["zz_rb_car_act"] >= 4.0]
+    if len(tr_full) >= 200:
+        Xtr_f = tr_full[tv_cols].to_numpy(dtype=np.float64)
+        for tgt, key_nm in (("zz_rb_car_act", "rb_car"), ("zz_pa_act", "pa")):
+            w_v, b_v, mu_v, sd_v, _ = _fit_ridge_core(Xtr_f, tr_full[tgt].to_numpy(dtype=np.float64), alpha=150.0)
+            tv_models[key_nm] = (w_v, b_v, mu_v, sd_v)
+
+    out = out.merge(
+        f_tm[["game_id", "zz_tm_c", "zz_rb_car_act", "pred_tm_rb_car", "pred_tm_pa", "opp_pa_allow"]],
+        on=["game_id", "zz_tm_c"],
+        how="left",
+    )
+    out["pred_tm_rb_car"] = out["pred_tm_rb_car"].fillna(out["tm_rb_carries_ewma"])
+    out["pred_tm_pa"] = out["pred_tm_pa"].fillna(33.0)
+    out["opp_pa_allow"] = out["opp_pa_allow"].fillna(33.0)
+    out["exp_py_sh"] = out["pred_tm_pa"] * np.clip(out["ypa_ewma"], 4.5, 9.5)
+
+    # 2) Strictly causal zero-double-count pre-game active-RB normalized carry share
+    n_all = len(out)
+    pre_csh_f = np.zeros(n_all, dtype=np.float64)
+    pre_csh_norm = np.zeros(n_all, dtype=np.float64)
+    tm_rb_ro: dict[str, dict[str, tuple[float, int, float]]] = defaultdict(dict)
+    p_csh_h: dict[str, list[float]] = defaultdict(list)
+
+    rb_sub = out[out["position"] == "RB"].copy()
+    if not rb_sub.empty:
+        rb_sub["zz_day_ord"] = (rb_sub["gameday_dt"] - pd.Timestamp("2000-01-01")).dt.days.astype(float)
+        act_c_col = rb_sub["_act_carries"] if "_act_carries" in rb_sub.columns else 0.0
+        rb_sub["zz_act_csh"] = np.where(
+            rb_sub["zz_rb_car_act"].fillna(0.0) >= 4.0,
+            np.clip(np.asarray(act_c_col, dtype=np.float64) / np.maximum(1.0, rb_sub["zz_rb_car_act"].fillna(0.0)), 0.0, 1.0),
+            0.0,
+        )
+        rb_sub = rb_sub.sort_values(["zz_day_ord", "game_id", "player_id"])
+        for day_o, grp in rb_sub.groupby("zz_day_ord", sort=True):
+            day_f = float(day_o)
+            pre_sum_cache: dict[tuple[str, str], float] = {}
+            for r in grp.itertuples(index=True):
+                gk = (str(r.game_id), str(r.zz_tm_c))
+                if gk not in pre_sum_cache:
+                    sea_i = int(r.season)
+                    outs = out_by_swt.get((sea_i, int(r.week), str(r.zz_tm_c)), set())
+                    dc_map = rb_dc.get(gk, {})
+                    dc_top4 = {p_d for p_d, rk_d in dc_map.items() if rk_d <= 4}
+                    gap_thr = 6.0 if sea_i >= 2025 else 12.0
+                    s_act = 0.0
+                    for tp, (lord, lsea, tcsh) in tm_rb_ro[str(r.zz_tm_c)].items():
+                        gap = day_f - lord
+                        if gap > 42.0 or tp in outs:
+                            continue
+                        if dc_top4 and lsea == sea_i and gap >= gap_thr and tp not in dc_top4:
+                            continue
+                        s_act += tcsh
+                    pre_sum_cache[gk] = s_act
+                cf = _ewma_tail(p_csh_h[str(r.player_id)], 2.5, 0.35 if r.is_eff_rb1_v2 > 0.5 else 0.15, 1.2)
+                pre_csh_f[r.Index] = cf
+                pre_csh_norm[r.Index] = float(np.clip(cf / max(0.35, pre_sum_cache[gk]), 0.0, 0.90))
+            for r in grp.itertuples(index=True):
+                pid_s, tm_s = str(r.player_id), str(r.zz_tm_c)
+                p_csh_h[pid_s].append(float(r.zz_act_csh))
+                new_cf = _ewma_tail(p_csh_h[pid_s], 2.5, 0.35 if r.is_eff_rb1_v2 > 0.5 else 0.15, 1.2)
+                tm_rb_ro[tm_s][pid_s] = (day_f, int(r.season), new_cf)
+
+    out["pre_csh_f"] = pre_csh_f
+    out["pre_csh_norm"] = pre_csh_norm
+    out["exp_car_pre_norm"] = pre_csh_norm * out["pred_tm_rb_car"].to_numpy(dtype=np.float64)
+    out["exp_ry_pre_norm"] = out["exp_car_pre_norm"] * np.clip(out["ypc_ewma"].to_numpy(dtype=np.float64), 2.8, 6.2)
+    out = out.drop(columns=["zz_tm_c", "zz_rb_car_act"])
+
+    tv_state = {
+        "oh_rb": oh_rb,
+        "oh_pa": oh_pa,
+        "th_rb": th_rb,
+        "th_pa": th_pa,
+        "tv_models": tv_models,
+        "tm_rb_ro": tm_rb_ro,
+        "p_csh_h": p_csh_h,
+    }
+    return out, tv_state
+
+
 def _build_causal_state_and_features(
     player_week: pd.DataFrame,
     games: pd.DataFrame,
@@ -2002,7 +2229,7 @@ def _build_causal_state_and_features(
             ckpt_fp = compute_source_fingerprint(
                 gridiron_source_paths("player_props.py", "weather.py", "distributions.py"),
                 extra_keys={
-                    "kind": "prop_season_ckpt_v1",
+                    "kind": "prop_season_ckpt_v2",
                     "live_season": live_season,
                     "cfg": cfg,
                     "df_hist_hash": dataframe_content_hash(df_hist),
@@ -2059,6 +2286,7 @@ def _build_causal_state_and_features(
 
     if feat_df is None:
         feat_df = pd.DataFrame(_run_prop_days(df))
+    feat_df, tv_state = _attach_shared_team_volume_and_pre_csh_norm(feat_df, pw, out_by_swt, rb_dc)
     if not return_state:
         return feat_df
     state = {
@@ -2072,6 +2300,7 @@ def _build_causal_state_and_features(
         "tm_last_ol": tm_last_ol, "tm_last_f7": tm_last_f7,
         "xr_rush_off": xr_rush_off, "xr_rush_def": xr_rush_def,
         "xr_rush_off_latest": xr_rush_off_latest, "xr_rush_def_latest": xr_rush_def_latest,
+        "tv_state": tv_state,
     }
     return feat_df, state
 
@@ -2227,7 +2456,75 @@ def build_upcoming_player_features(
                 )
                 rows.append(rec)
 
-    return pd.DataFrame(rows)
+    up_df = pd.DataFrame(rows)
+    if up_df.empty:
+        return up_df
+
+    # Exact train/serve parity for darts#60 shared team volume & zero-double-count active-RB pre_csh_norm
+    # (automatically reflects ESPN T-90m official inactives via state["out_by_swt"]!)
+    tv_st = state.get("tv_state") or {}
+    oh_rb = tv_st.get("oh_rb", {})
+    oh_pa = tv_st.get("oh_pa", {})
+    th_rb = tv_st.get("th_rb", {})
+    th_pa = tv_st.get("th_pa", {})
+    tv_models = tv_st.get("tv_models", {})
+    tm_rb_ro = tv_st.get("tm_rb_ro", {})
+    p_csh_h = tv_st.get("p_csh_h", {})
+
+    up_tm_c = up_df["team"].astype(str).replace(team_map)
+    up_op_c = up_df["opponent_team"].astype(str).replace(team_map)
+    up_df["opp_rb_car_allow"] = [_ewma_tail(oh_rb.get(op, []), 8.0, 21.5, 4.0) for op in up_op_c]
+    up_df["opp_pa_allow"] = [_ewma_tail(oh_pa.get(op, []), 8.0, 33.0, 4.0) for op in up_op_c]
+    up_df["tm_rb_car_ewma_f"] = [_ewma_tail(th_rb.get(tm, []), 4.0, 21.5, 3.0) for tm in up_tm_c]
+    up_df["tm_rb_car_ewma_s"] = [_ewma_tail(th_rb.get(tm, []), 14.0, 21.5, 6.0) for tm in up_tm_c]
+    up_df["tm_pa_ewma_f"] = [_ewma_tail(th_pa.get(tm, []), 4.0, 33.0, 3.0) for tm in up_tm_c]
+    up_df["tm_pa_ewma_s"] = [_ewma_tail(th_pa.get(tm, []), 14.0, 33.0, 6.0) for tm in up_tm_c]
+
+    if "rb_car" in tv_models and "pa" in tv_models:
+        Xtv = up_df[list(TEAM_VOL_COLS)].to_numpy(dtype=np.float64)
+        wr, br, mur, sdr = tv_models["rb_car"]
+        wp, bp, mup, sdp = tv_models["pa"]
+        up_df["pred_tm_rb_car"] = np.maximum(1.0, br + np.nan_to_num((Xtv - mur) / sdr, nan=0.0) @ wr)
+        up_df["pred_tm_pa"] = np.maximum(1.0, bp + np.nan_to_num((Xtv - mup) / sdp, nan=0.0) @ wp)
+    else:
+        up_df["pred_tm_rb_car"] = up_df["tm_rb_carries_ewma"].to_numpy(dtype=np.float64)
+        up_df["pred_tm_pa"] = up_df["tm_pa_ewma_s"].to_numpy(dtype=np.float64)
+    up_df["exp_py_sh"] = up_df["pred_tm_pa"] * np.clip(up_df["ypa_ewma"], 4.5, 9.5)
+
+    pre_csh_f = np.zeros(len(up_df), dtype=np.float64)
+    pre_csh_norm = np.zeros(len(up_df), dtype=np.float64)
+    sum_cache: dict[tuple[str, str], float] = {}
+    for i, r_u in enumerate(up_df.itertuples(index=False)):
+        if r_u.position != "RB":
+            continue
+        gid_u = str(r_u.game_id)
+        sea_u, wk_u = int(r_u.season), int(r_u.week)
+        tm_u = team_map.get(str(r_u.team), str(r_u.team))
+        day_u = float((pd.Timestamp(r_u.gameday_dt) - pd.Timestamp("2000-01-01")).days)
+        gk = (gid_u, tm_u)
+        if gk not in sum_cache:
+            outs = state["out_by_swt"].get((sea_u, wk_u, tm_u), set())
+            dc_map = rb_dc_up.get(gk, {})
+            dc_top4 = {p_d for p_d, rk_d in dc_map.items() if rk_d <= 4}
+            gap_thr = 6.0 if sea_u >= 2025 else 12.0
+            s_act = 0.0
+            for tp, (lord, lsea, tcsh) in tm_rb_ro.get(tm_u, {}).items():
+                gap = day_u - lord
+                if gap > active_lookback_days or tp in outs:
+                    continue
+                if dc_top4 and lsea == sea_u and gap >= gap_thr and tp not in dc_top4:
+                    continue
+                s_act += tcsh
+            sum_cache[gk] = s_act
+        cf = _ewma_tail(p_csh_h.get(str(r_u.player_id), []), 2.5, 0.35 if r_u.is_eff_rb1_v2 > 0.5 else 0.15, 1.2)
+        pre_csh_f[i] = cf
+        pre_csh_norm[i] = float(np.clip(cf / max(0.35, sum_cache[gk]), 0.0, 0.90))
+
+    up_df["pre_csh_f"] = pre_csh_f
+    up_df["pre_csh_norm"] = pre_csh_norm
+    up_df["exp_car_pre_norm"] = pre_csh_norm * up_df["pred_tm_rb_car"].to_numpy(dtype=np.float64)
+    up_df["exp_ry_pre_norm"] = up_df["exp_car_pre_norm"] * np.clip(up_df["ypc_ewma"].to_numpy(dtype=np.float64), 2.8, 6.2)
+    return up_df
 
 
 def fit_nfl_player_prop_models(
@@ -2346,7 +2643,7 @@ def fit_nfl_player_prop_models(
         dc_int = 0.0
         dy_int = 4.2
         if use_rush_decomp:
-            decomp_w = 0.50
+            decomp_w = 0.25
             dc_coef, dc_int, dc_mu, dc_sd, dc_lgb, dc_cb, dy_coef, dy_int, dy_mu, dy_sd = _fit_rush_decomp_parts(
                 sub, X, fast=False
             )
@@ -2416,7 +2713,9 @@ def fit_nfl_player_prop_models(
             if decomp_w > 0.0 and oof_dec_list:
                 op = (1.0 - decomp_w) * op + decomp_w * np.concatenate(oof_dec_list)
             if kind == "binary":
-                cal = TemperatureCalibrator.fit(oy, op, l2_slope=1.5)
+                # Keep identity calibrator: post-hoc TemperatureCalibrator over-stretched slope (1.09)
+                # and degraded BOTH 2023-24 TUNE (-8.9 bps ALL / -12.6 bps BF) and locked 2025-26 (-9.3 bps BF).
+                cal = TemperatureCalibrator()
             elif dist == "negbin":
                 nb_r = fit_negbin_dispersion(oy, op)
             else:

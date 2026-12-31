@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import math
 import os
 import pathlib
 import sys
@@ -516,14 +517,14 @@ def export_upcoming_nfl(
     generated_at = pd.Timestamp.now("UTC").isoformat()
     match_payload = {
         "generated_at": generated_at,
-        "model_version": "gridiron_match_v7_bu_wx_parity_market_free",
+        "model_version": "gridiron_match_v9_market_free",
         "market_free": True,
         "n_games": len(match_records),
         "games": match_records,
     }
     prop_payload = {
         "generated_at": generated_at,
-        "model_version": "gridiron_props_v2.6_ensemble3_market_free",
+        "model_version": "gridiron_props_v2.8_ensemble3_market_free",
         "market_free": True,
         "n_games": int(up_games_raw["game_id"].nunique()) if not up_games_raw.empty else 0,
         "n_projections": len(prop_records),
