@@ -707,7 +707,7 @@ def test_shadow_clv_alt_line_side_inference() -> None:
 
     spec = importlib.util.spec_from_file_location(
         "grade_nfl_shadow_clv",
-        r"C:\dev\gridironverse\scripts\grade_nfl_shadow_clv.py",
+        str(Path(__file__).resolve().parents[1] / "scripts" / "grade_nfl_shadow_clv.py"),
     )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -817,7 +817,7 @@ def test_props_v28_pre_csh_norm_anti_leakage_and_live_parity() -> None:
     # 1) Verify export_upcoming.py imports math (guards live outdoor_precip log1p path)
     spec = importlib.util.spec_from_file_location(
         "export_upcoming",
-        r"C:\dev\gridironverse\scripts\export_upcoming.py",
+        str(Path(__file__).resolve().parents[1] / "scripts" / "export_upcoming.py"),
     )
     assert spec is not None and spec.loader is not None
     exp_mod = importlib.util.module_from_spec(spec)
