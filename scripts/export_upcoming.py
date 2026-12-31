@@ -9,6 +9,7 @@ and writes:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import pathlib
@@ -41,11 +42,89 @@ from gridiron_py import (
     predict_upcoming_props,
     sync_nfl_historical_forecast_weather,
 )
+from gridiron_py.feature_cache import (
+    compute_source_fingerprint,
+    dataframe_content_hash,
+    gridiron_source_paths,
+    load_or_build_checkpoint,
+    load_or_build_object,
+    load_or_build_table,
+    overlay_live_injuries_on_prop_state,
+    resolve_feature_cache_dir,
+)
 
 
 def _opt_parquet(cache_dir: pathlib.Path, name: str) -> pd.DataFrame | None:
     p = cache_dir / name
     return pd.read_parquet(p) if p.exists() else None
+
+
+def _fetch_live_weather_parallel(
+    up_mdf: pd.DataFrame,
+    *,
+    max_days_ahead: int = 14,
+    max_workers: int = 8,
+    deadline_sec: float = 25.0,
+) -> dict[str, dict[str, Any]]:
+    """Fetch live Open-Meteo kickoff forecasts concurrently across upcoming games with hard wall-clock bound."""
+    if up_mdf.empty:
+        return {}
+    now_dt = pd.Timestamp.now().normalize()
+    jobs: list[tuple[str, str, str, str]] = []
+    for r in up_mdf.itertuples(index=False):
+        days_out = (pd.Timestamp(r.gameday_dt) - now_dt).days
+        if -1 <= days_out <= max_days_ahead:
+            jobs.append((
+                str(r.game_id),
+                str(r.home_team),
+                pd.Timestamp(r.gameday_dt).strftime("%Y-%m-%d"),
+                str(r.gametime),
+            ))
+    if not jobs:
+        return {}
+
+    # Deduplicate identical (home_team, gameday, gametime) HTTP calls
+    unique_keys = list({(ht, gd, gt) for _, ht, gd, gt in jobs})
+    by_key: dict[tuple[str, str, str], dict[str, Any] | None] = {}
+    workers = max(1, min(max_workers, len(unique_keys)))
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        fut_map = {
+            pool.submit(fetch_openmeteo_kickoff_forecast, ht, gd, gt, timeout=8): (ht, gd, gt)
+            for ht, gd, gt in unique_keys
+        }
+        try:
+            for fut in as_completed(fut_map, timeout=deadline_sec):
+                key = fut_map[fut]
+                try:
+                    by_key[key] = fut.result(timeout=0.5)
+                except Exception:
+                    by_key[key] = None
+        except TimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    overrides: dict[str, dict[str, Any]] = {}
+    for gid, ht, gd, gt in jobs:
+        fc = by_key.get((ht, gd, gt))
+        if fc is not None:
+            overrides[gid] = fc
+    return overrides
+
+
+def _write_latest_match_features_pointer(
+    cache_dir: pathlib.Path,
+    base_fp: str,
+    full_fp: str,
+) -> None:
+    """Record latest live-enriched match_features fingerprint for a given base_fp so
+    ``build_advanced_models.py --futures-only`` can reuse it on the same refresh run."""
+    cdir = resolve_feature_cache_dir(cache_dir)
+    ptr = cdir / f"match_features_latest__{base_fp}.json"
+    tmp = ptr.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"base_fp": base_fp, "full_fp": full_fp}), encoding="utf-8")
+    os.replace(tmp, ptr)
 
 
 def export_upcoming_nfl(
@@ -55,6 +134,7 @@ def export_upcoming_nfl(
     live_espn: bool = True,
     write_shadow_log: bool = True,
     max_days_ahead: int = 14,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     games = pd.read_parquet(cache_dir / "games.parquet")
@@ -85,38 +165,78 @@ def export_upcoming_nfl(
         injs, espn_live, up_games_for_inj, players_bio=players, player_week=pw
     )
 
-    # 1) Build match features including upcoming unplayed games (Match v7 + Draft-Capital QB Prior + Open-Meteo Forecast Parity)
-    mdf_all = build_nfl_match_features(
-        games, player_week=pw, pbp_team_game=pbp_t,
-        injuries=injs_live, snap_counts=snaps, xrapm_asof=xrapm_asof,
-        depth_charts=dcharts, forecast_weather=fc_wx, players_bio=players,
-        min_season=2018, include_upcoming=True,
+    # Fingerprints for shared deterministic feature/model caches (auto-invalidate on any code/data edit)
+    match_data_paths = [
+        cache_dir / name
+        for name in (
+            "games.parquet",
+            "nfl_player_week_all.parquet",
+            "nfl_pbp_team_game.parquet",
+            "nfl_injuries_all.parquet",
+            "nfl_snap_counts_all.parquet",
+            "nfl_xrapm_by_season_asof.parquet",
+            "nfl_depth_charts_all.parquet",
+            "nfl_historical_forecast_weather.parquet",
+            "players.parquet",
+        )
+    ]
+    match_src_paths = gridiron_source_paths("match_model.py", "ratings.py", "weather.py", "distributions.py")
+    match_base_fp = compute_source_fingerprint(
+        match_src_paths,
+        extra_keys={"min_season": 2018, "include_upcoming": True},
+        data_paths=match_data_paths,
     )
+    injs_live_hash = dataframe_content_hash(
+        injs_live,
+        cols=("season", "week", "team", "gsis_id", "report_status", "practice_status"),
+        order_invariant=True,
+    )
+    match_full_fp = compute_source_fingerprint(
+        match_src_paths,
+        extra_keys={"min_season": 2018, "include_upcoming": True, "injs_live_hash": injs_live_hash},
+        data_paths=match_data_paths,
+    )
+
+    cache_hits: dict[str, bool] = {}
+
+    # 1) Build match features including upcoming unplayed games (Match v7 + Draft-Capital QB Prior + Open-Meteo Forecast Parity)
+    def _build_mdf() -> pd.DataFrame:
+        return build_nfl_match_features(
+            games, player_week=pw, pbp_team_game=pbp_t,
+            injuries=injs_live, snap_counts=snaps, xrapm_asof=xrapm_asof,
+            depth_charts=dcharts, forecast_weather=fc_wx, players_bio=players,
+            min_season=2018, include_upcoming=True,
+        )
+
+    if use_cache:
+        mdf_all, cache_hits["match_features"] = load_or_build_table(
+            "match_features", match_full_fp, _build_mdf, cache_dir=cache_dir
+        )
+        _write_latest_match_features_pointer(cache_dir, match_base_fp, match_full_fp)
+    else:
+        mdf_all = _build_mdf()
+        cache_hits["match_features"] = False
+
     comp = mdf_all[mdf_all["actual_margin"].notna()].copy()
     max_season = int(comp["season"].max())
     up_mask = mdf_all["actual_margin"].isna()
     up_mdf = mdf_all[up_mask].copy()
 
-    # Optional live Open-Meteo kickoff forecasts for outdoor fixtures
+    # Optional live Open-Meteo kickoff forecasts for outdoor fixtures (parallelized!)
     wx_overrides: dict[str, dict[str, Any]] = {}
     if live_weather and not up_mdf.empty:
-        now_dt = pd.Timestamp.now().normalize()
-        for r in up_mdf.itertuples(index=False):
-            gid = str(r.game_id)
-            days_out = (pd.Timestamp(r.gameday_dt) - now_dt).days
-            if -1 <= days_out <= max_days_ahead:
-                fc = fetch_openmeteo_kickoff_forecast(
-                    str(r.home_team), pd.Timestamp(r.gameday_dt).strftime("%Y-%m-%d"), str(r.gametime)
-                )
-                if fc is not None:
-                    wx_overrides[gid] = fc
-                    if not is_stadium_enclosed(r.roof, str(r.home_team)):
-                        w = float(np.clip(fc["wind_mph"], 0.0, 35.0))
-                        t_f = float(fc["temp_f"])
-                        idx = up_mdf.index[up_mdf["game_id"] == gid]
-                        up_mdf.loc[idx, "outdoor_wind"] = w
-                        up_mdf.loc[idx, "wind_excess"] = max(0.0, w - 10.0)
-                        up_mdf.loc[idx, "outdoor_cold"] = max(0.0, 40.0 - t_f)
+        wx_overrides = _fetch_live_weather_parallel(up_mdf, max_days_ahead=max_days_ahead)
+        for gid, fc in wx_overrides.items():
+            idx = up_mdf.index[up_mdf["game_id"] == gid]
+            if len(idx) == 0:
+                continue
+            r0 = up_mdf.loc[idx[0]]
+            if not is_stadium_enclosed(r0["roof"], str(r0["home_team"])):
+                w = float(np.clip(fc["wind_mph"], 0.0, 35.0))
+                t_f = float(fc["temp_f"])
+                up_mdf.loc[idx, "outdoor_wind"] = w
+                up_mdf.loc[idx, "wind_excess"] = max(0.0, w - 10.0)
+                up_mdf.loc[idx, "outdoor_cold"] = max(0.0, 40.0 - t_f)
 
     # Fit Champion v4 Match Model on ALL completed games through max_season
     mm = fit_nfl_match_model(mdf_all, train_min_season=2018, train_max_season=max_season)
@@ -213,23 +333,134 @@ def export_upcoming_nfl(
             })
 
     # 2) Build historical player features + latest causal state, fit 6-prop 3-family ensemble on all completed games
-    rr = build_causal_ridge_team_ratings(games, pbp_team_game=pbp_t, min_season=2018)
-    mscript_hist = build_expanding_match_script(mdf_all[mdf_all["actual_margin"].notna()])
+    rr_fp = compute_source_fingerprint(
+        gridiron_source_paths("ratings.py"),
+        extra_keys={"min_season": 2018, "rating_config": "default"},
+        data_paths=[cache_dir / "games.parquet", cache_dir / "nfl_pbp_team_game.parquet"],
+    )
+    if use_cache:
+        rr, cache_hits["ridge_ratings"] = load_or_build_table(
+            "ridge_ratings_default",
+            rr_fp,
+            lambda: build_causal_ridge_team_ratings(games, pbp_team_game=pbp_t, min_season=2018),
+            cache_dir=cache_dir,
+        )
+    else:
+        rr = build_causal_ridge_team_ratings(games, pbp_team_game=pbp_t, min_season=2018)
+        cache_hits["ridge_ratings"] = False
+
+    mscript_fp = compute_source_fingerprint(
+        match_src_paths,
+        extra_keys={"min_season": 2018, "n_completed": int(len(comp))},
+        data_paths=match_data_paths,
+    )
+    if use_cache:
+        mscript_hist, cache_hits["match_script_hist"] = load_or_build_table(
+            "match_script_hist",
+            mscript_fp,
+            lambda: build_expanding_match_script(comp),
+            cache_dir=cache_dir,
+        )
+    else:
+        mscript_hist = build_expanding_match_script(comp)
+        cache_hits["match_script_hist"] = False
     mscript_full = pd.concat([mscript_hist, pd.DataFrame(up_script_rows)], ignore_index=True)
 
-    feat_hist, causal_state = _build_causal_state_and_features(
-        pw, games, snap_counts=snaps, injuries=injs_live,
-        config=NFLPropConfig(script_source="model", model_family="ensemble3"),
-        pbp_player_game=pbp_p, pbp_team_game=pbp_t, ridge_ratings=rr,
-        match_script_df=mscript_full, players_bio=players,
-        ngs_passing=ngs_p, ngs_rushing=ngs_ru, ngs_receiving=ngs_re,
-        depth_charts=dcharts, xrapm_asof=xrapm_asof,
-        return_state=True,
+    prop_cfg = NFLPropConfig(script_source="model", model_family="ensemble3")
+    prop_data_paths = [
+        cache_dir / name
+        for name in (
+            "games.parquet",
+            "nfl_player_week_all.parquet",
+            "nfl_snap_counts_all.parquet",
+            "nfl_injuries_all.parquet",
+            "nfl_pbp_player_game.parquet",
+            "nfl_pbp_team_game.parquet",
+            "players.parquet",
+            "ngs_passing.parquet",
+            "ngs_rushing.parquet",
+            "ngs_receiving.parquet",
+            "nfl_depth_charts_all.parquet",
+            "nfl_xrapm_by_season_asof.parquet",
+            "nfl_historical_forecast_weather.parquet",
+        )
+    ]
+    prop_src_paths = gridiron_source_paths(
+        "player_props.py", "match_model.py", "ratings.py", "weather.py", "distributions.py"
     )
-    prop_models = fit_nfl_player_prop_models(
-        feat_hist, train_min_season=2019, train_max_season=max_season,
-        config=NFLPropConfig(script_source="model", model_family="ensemble3"),
+    # Match merge_espn_live_injuries' dedup on historical completed games so historical feat_hist
+    # is 100% bit-exact AND completely invariant to live ESPN upcoming-week updates!
+    injs_base_dedup = (
+        injs.drop_duplicates(subset=["season", "week", "team", "gsis_id"], keep="last").reset_index(drop=True)
+        if (injs is not None and not injs.empty and {"season", "week", "team", "gsis_id"}.issubset(injs.columns))
+        else injs
     )
+    prop_feat_fp = compute_source_fingerprint(
+        prop_src_paths,
+        extra_keys={
+            "config": prop_cfg,
+            "mscript_hist_fp": mscript_fp,
+            "injs_dedup": True,
+        },
+        data_paths=prop_data_paths,
+    )
+
+    def _build_prop_hist_and_base_state() -> tuple[pd.DataFrame, dict[str, Any]]:
+        out = _build_causal_state_and_features(
+            pw, games, snap_counts=snaps, injuries=injs_base_dedup,
+            config=prop_cfg,
+            pbp_player_game=pbp_p, pbp_team_game=pbp_t, ridge_ratings=rr,
+            match_script_df=mscript_hist, players_bio=players,
+            ngs_passing=ngs_p, ngs_rushing=ngs_ru, ngs_receiving=ngs_re,
+            depth_charts=dcharts, xrapm_asof=xrapm_asof,
+            return_state=True,
+        )
+        assert isinstance(out, tuple)
+        return out
+
+    if use_cache:
+        feat_hist, base_state, cache_hits["prop_features"] = load_or_build_checkpoint(
+            "prop_causal_state_and_features",
+            prop_feat_fp,
+            _build_prop_hist_and_base_state,
+            cache_dir=cache_dir,
+        )
+        causal_state = overlay_live_injuries_on_prop_state(base_state, injs_live)
+    else:
+        feat_hist, causal_state = _build_causal_state_and_features(
+            pw, games, snap_counts=snaps, injuries=injs_live,
+            config=prop_cfg,
+            pbp_player_game=pbp_p, pbp_team_game=pbp_t, ridge_ratings=rr,
+            match_script_df=mscript_full, players_bio=players,
+            ngs_passing=ngs_p, ngs_rushing=ngs_ru, ngs_receiving=ngs_re,
+            depth_charts=dcharts, xrapm_asof=xrapm_asof,
+            return_state=True,
+        )
+        cache_hits["prop_features"] = False
+
+    prop_model_fp = compute_source_fingerprint(
+        gridiron_source_paths("player_props.py", "distributions.py"),
+        extra_keys={
+            "prop_feat_fp": prop_feat_fp,
+            "train_min_season": 2019,
+            "train_max_season": max_season,
+            "config": prop_cfg,
+        },
+    )
+    if use_cache:
+        prop_models, cache_hits["prop_models"] = load_or_build_object(
+            "prop_models_ensemble3",
+            prop_model_fp,
+            lambda: fit_nfl_player_prop_models(
+                feat_hist, train_min_season=2019, train_max_season=max_season, config=prop_cfg
+            ),
+            cache_dir=cache_dir,
+        )
+    else:
+        prop_models = fit_nfl_player_prop_models(
+            feat_hist, train_min_season=2019, train_max_season=max_season, config=prop_cfg
+        )
+        cache_hits["prop_models"] = False
 
     up_games_raw = games[(games["season"] >= max_season) & games["home_score"].isna()].copy()
     up_pfeat = build_upcoming_player_features(
@@ -309,6 +540,7 @@ def export_upcoming_nfl(
         "n_prop_projections": len(prop_records),
         "n_live_weather": len(wx_overrides),
         "n_espn_games": len(espn_live["games"]),
+        "cache_hits": cache_hits,
         "elapsed_sec": round(time.perf_counter() - t0, 1),
     }
 
@@ -318,6 +550,7 @@ def main() -> None:
     ap.add_argument("--live-weather", action="store_true", help="Fetch live Open-Meteo kickoff forecasts for outdoor games.")
     ap.add_argument("--no-espn", action="store_true", help="Skip live ESPN T-90m inactives & kickoff countdown fetch.")
     ap.add_argument("--no-shadow-log", action="store_true", help="Do not append to shadow_slate_log.jsonl.")
+    ap.add_argument("--no-cache", action="store_true", help="Bypass feature_cache and force full cold rebuild.")
     ap.add_argument("--cache-dir", type=pathlib.Path, default=NFL_CACHE_DIR)
     args = ap.parse_args()
 
@@ -326,6 +559,7 @@ def main() -> None:
         live_weather=args.live_weather,
         live_espn=(not args.no_espn),
         write_shadow_log=(not args.no_shadow_log),
+        use_cache=(not args.no_cache),
     )
     for k, v in res.items():
         print(f"  {k:22s}: {v}")

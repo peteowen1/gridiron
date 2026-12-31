@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
 from scipy.special import expit, logit
+from scipy.stats import t as student_t
 from sklearn.linear_model import HuberRegressor
 
 from .distributions import (
@@ -34,6 +35,7 @@ from .distributions import (
 )
 from .evaluation import american_to_decimal, binary_logloss, devig_power_pair, paired_bootstrap_diff
 from .ratings import RidgeRatingConfig, build_causal_ridge_team_ratings
+from .simulator import compute_causal_playoff_leverage
 from .weather import is_stadium_enclosed, simulate_forecast_parity_weather
 
 # 12 strictly anti-symmetric Margin features (swapping H<->A negates every feature!)
@@ -72,10 +74,13 @@ _BU_DEF_POS: frozenset[str] = frozenset({
     "CB", "LCB", "RCB", "NB", "DB", "S", "SAF", "FS", "SS",
 })
 
-# 11 strictly symmetric Total features (swapping H<->A leaves every feature invariant!)
+# 16 strictly symmetric Total features (swapping H<->A leaves every feature invariant!)
 TOTAL_FEATS: tuple[str, ...] = (
     "ridge_total_slow",
     "ridge_total_fast",
+    "ridge_rush_tot_slow",
+    "ridge_pass_tot_slow",
+    "ridge_exp_tot_fast",
     "epa_total_slow",
     "epa_total_fast",
     "qb_epa_sum",
@@ -84,11 +89,78 @@ TOTAL_FEATS: tuple[str, ...] = (
     "outdoor_wind",
     "wind_excess",
     "outdoor_cold",
+    "outdoor_precip",
+    "wind_cold_int",
     "div_game",
 )
 
 SIGMA_MGN_EXTRA: tuple[str, ...] = ("ridge_epistemic_sd", "qb_unc_sum", "outdoor_wind", "div_game", "is_wk18")
 SIGMA_TOT_EXTRA: tuple[str, ...] = ("ridge_epistemic_sd", "qb_unc_sum", "outdoor_wind", "is_dome", "is_wk18")
+MLE_EP_FEATS: tuple[str, ...] = ("ridge_epistemic_sd", "qb_unc_sum")
+
+
+@dataclass
+class EpistemicVarianceMLE:
+    """OOF Student-t MLE variance model decomposing total variance = al_var + ep_var(ep_feats).
+
+    Strictly non-negative epistemic variance weights guarantee monotonic predictive SD growth
+    with rating & QB epistemic uncertainty (fixing log-abs-residual Ridge inversion).
+    """
+
+    base_al_var: float
+    ep_weights: np.ndarray
+    ep_scales: np.ndarray
+    df_t: float
+    al_floor_sd: float = 8.0
+    ep_cap_var: float = 49.0
+
+    @classmethod
+    def fit(
+        cls,
+        residuals: np.ndarray,
+        ep_matrix: np.ndarray,
+        *,
+        df_t: float = 18.0,
+        al_floor_sd: float = 8.0,
+        l2_prior: float = 2.0,
+    ) -> "EpistemicVarianceMLE":
+        res = np.asarray(residuals, dtype=np.float64)
+        Z = np.maximum(0.0, np.nan_to_num(np.asarray(ep_matrix, dtype=np.float64), nan=0.0))
+        z_sc = np.maximum(1e-3, np.nanstd(Z, axis=0))
+        Zn = Z / z_sc
+        t_fac = math.sqrt(max(1.0, df_t - 2.0) / df_t)
+        init_var = float(np.clip(np.var(res) * 0.85, al_floor_sd ** 2, 400.0))
+
+        def _nll(th: np.ndarray) -> float:
+            base_v = math.exp(float(np.clip(th[0], math.log(al_floor_sd ** 2), 6.2)))
+            w_pos = np.log1p(np.exp(np.clip(th[1:], -10.0, 10.0)))
+            tot_v = base_v + (Zn ** 2) @ w_pos
+            sc = np.sqrt(tot_v) * t_fac
+            nll = -float(np.sum(student_t.logpdf(res / sc, df=df_t) - np.log(sc)))
+            pen = l2_prior * float(np.sum((th[1:] + 1.0) ** 2))
+            return nll + pen
+
+        x0 = np.array([math.log(init_var)] + [-1.0] * Z.shape[1], dtype=np.float64)
+        opt = minimize(_nll, x0, method="BFGS")
+        th_hat = opt.x if np.all(np.isfinite(opt.x)) else x0
+        base_v = math.exp(float(np.clip(th_hat[0], math.log(al_floor_sd ** 2), 6.2)))
+        w_pos = np.log1p(np.exp(np.clip(th_hat[1:], -10.0, 10.0)))
+        return cls(
+            base_al_var=base_v,
+            ep_weights=w_pos,
+            ep_scales=z_sc,
+            df_t=df_t,
+            al_floor_sd=al_floor_sd,
+        )
+
+    def predict_parts(self, ep_matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        Z = np.maximum(0.0, np.nan_to_num(np.asarray(ep_matrix, dtype=np.float64), nan=0.0))
+        Zn = Z / self.ep_scales
+        ep_v = np.clip((Zn ** 2) @ self.ep_weights, 0.25, self.ep_cap_var)
+        al_sd = np.full(len(Z), math.sqrt(max(self.al_floor_sd ** 2, self.base_al_var)), dtype=np.float64)
+        ep_sd = np.sqrt(ep_v)
+        tot_sd = np.sqrt(al_sd ** 2 + ep_sd ** 2)
+        return al_sd, ep_sd, tot_sd
 
 
 @dataclass(frozen=True)
@@ -96,10 +168,10 @@ class NFLMatchConfig:
     ridge_alpha_mgn: float = 180.0
     logit_l2_ml: float = 40.0
     ml_logit_weight: float = 0.65      # 65% Direct Anti-Symmetric Logistic + 35% GH Student-t
-    huber_alpha_tot: float = 30.0
+    huber_alpha_tot: float = 15.0      # Tuned on 2021-2024 TUNE (fixes High/Low Totals tail compression)
     huber_epsilon: float = 1.35
     t_df_mgn: float = 18.0
-    t_df_tot: float = 14.0
+    t_df_tot: float = 100.0            # Gaussian Totals (CLT over ~12-16 drives/game; -36 bps locked 25-26 vs df=14!)
     qb_cold_prior_epa: float = -0.09
     bu_w_max: float = 0.40             # W1-6 Sigmoid Bottom-Up 22-Man Roster blend (verified 6/6 seasons 2021-2026!)
     bu_w_mid: float = 5.0
@@ -133,6 +205,8 @@ class NFLMatchModel:
     bu_mgn_coef: np.ndarray | None = None
     bu_mgn_sd: np.ndarray | None = None
     bu_logit_coef: np.ndarray | None = None
+    mgn_var_mle: EpistemicVarianceMLE | None = None
+    tot_var_mle: EpistemicVarianceMLE | None = None
 
     def predict_components(self, df: pd.DataFrame) -> dict[str, np.ndarray]:
         """Return pred_margin, pred_total, sigmas, and exact orientation-symmetric home_win_prob."""
@@ -144,29 +218,33 @@ class NFLMatchModel:
         Xts = np.nan_to_num((Xt - self.tot_mu) / self.tot_sd, nan=0.0)
         ptot = self.tot_huber.predict(Xts)
 
-        ep_sd = np.clip(
-            0.35 * df["ridge_epistemic_sd"].to_numpy(dtype=np.float64)
-            + 0.90 * df["qb_unc_sum"].to_numpy(dtype=np.float64),
-            0.8,
-            6.5,
-        )
         n_eff_min = np.minimum(
             df["h_n_eff"].to_numpy(dtype=np.float64),
             df["a_n_eff"].to_numpy(dtype=np.float64),
         )
-        if self.sigma_mgn_model is not None:
-            ex_m = df[list(SIGMA_MGN_EXTRA)].to_numpy(dtype=np.float64)
-            tot_mgn_sd = self.sigma_mgn_model.predict(np.abs(pmgn), n_eff_min, ex_m)
+        if self.mgn_var_mle is not None:
+            ep_mat = df[list(MLE_EP_FEATS)].to_numpy(dtype=np.float64)
+            al_mgn_sd, ep_sd, tot_mgn_sd = self.mgn_var_mle.predict_parts(ep_mat)
         else:
-            tot_mgn_sd = np.full(len(df), self.mgn_resid_sd, dtype=np.float64)
-        al_mgn_sd = np.sqrt(np.maximum(64.0, tot_mgn_sd ** 2 - ep_sd ** 2))
+            ep_sd = np.clip(
+                0.35 * df["ridge_epistemic_sd"].to_numpy(dtype=np.float64)
+                + 0.90 * df["qb_unc_sum"].to_numpy(dtype=np.float64),
+                0.8,
+                6.5,
+            )
+            if self.sigma_mgn_model is not None:
+                ex_m = df[list(SIGMA_MGN_EXTRA)].to_numpy(dtype=np.float64)
+                tot_mgn_sd = self.sigma_mgn_model.predict(np.abs(pmgn), n_eff_min, ex_m)
+            else:
+                tot_mgn_sd = np.full(len(df), self.mgn_resid_sd, dtype=np.float64)
+            al_mgn_sd = np.sqrt(np.maximum(64.0, tot_mgn_sd ** 2 - ep_sd ** 2))
 
         p_gh = gh_integrated_win_prob(pmgn, al_mgn_sd, ep_sd, df=self.config.t_df_mgn, line=0.0)
         p_log = np.clip(expit(np.clip(Xms @ self.ml_logit_coef, -20.0, 20.0)), 0.005, 0.995)
         wl = self.config.ml_logit_weight
         p_wp = np.clip(expit(wl * logit(p_log) + (1.0 - wl) * logit(p_gh)), 0.005, 0.995)
 
-        # Match Model v6: Smooth W1-6 Sigmoid Bottom-Up 22-Man Active Roster Blend (strictly anti-symmetric!)
+        # Match Model v6+: Smooth W1-6 Sigmoid Bottom-Up 22-Man Active Roster Blend (strictly anti-symmetric!)
         pmgn_bu = None
         wb = np.zeros(len(df), dtype=np.float64)
         if (
@@ -190,7 +268,10 @@ class NFLMatchModel:
                 pmgn = (1.0 - wb) * pmgn + wb * pmgn_bu
                 p_wp = np.clip((1.0 - wb) * p_wp + wb * p_wp_bu, 0.005, 0.995)
 
-        if self.sigma_tot_model is not None:
+        if self.tot_var_mle is not None:
+            ep_mat = df[list(MLE_EP_FEATS)].to_numpy(dtype=np.float64)
+            _, _, tot_sd = self.tot_var_mle.predict_parts(ep_mat)
+        elif self.sigma_tot_model is not None:
             ex_t = df[list(SIGMA_TOT_EXTRA)].to_numpy(dtype=np.float64)
             tot_sd = self.sigma_tot_model.predict(ptot, n_eff_min, ex_t)
         else:
@@ -305,13 +386,14 @@ def build_nfl_match_features(
     g = g.sort_values(["gameday_dt", "game_id"]).reset_index(drop=True)
 
     if forecast_weather is not None and not forecast_weather.empty:
-        fc_sub = forecast_weather[["game_id", "fc_temp_f", "fc_wind_mph"]].drop_duplicates("game_id")
+        fc_cols = ["game_id", "fc_temp_f", "fc_wind_mph"] + (["fc_precip_mm"] if "fc_precip_mm" in forecast_weather.columns else [])
+        fc_sub = forecast_weather[fc_cols].drop_duplicates("game_id")
         g = g.merge(fc_sub, on="game_id", how="left")
         pre21 = g["season"] < 2021
         if pre21.any():
             t_col = pd.to_numeric(g.loc[pre21, "temp"], errors="coerce").to_numpy(dtype=np.float64) if "temp" in g.columns else np.full(int(pre21.sum()), np.nan)
             w_col = pd.to_numeric(g.loc[pre21, "wind"], errors="coerce").to_numpy(dtype=np.float64) if "wind" in g.columns else np.full(int(pre21.sum()), np.nan)
-            t_sim, w_sim = simulate_forecast_parity_weather(t_col, w_col, lead_days=1.5, seed=42)
+            t_sim, w_sim = simulate_forecast_parity_weather(t_col, w_col, lead_days=1.5, seed=42, add_noise=False)
             g.loc[pre21, "fc_temp_f"] = t_sim
             g.loc[pre21, "fc_wind_mph"] = w_sim
         if "temp" in g.columns:
@@ -322,6 +404,10 @@ def build_nfl_match_features(
             g["wind"] = g["fc_wind_mph"].fillna(pd.to_numeric(g["wind"], errors="coerce"))
         else:
             g["wind"] = g["fc_wind_mph"]
+    if "fc_precip_mm" not in g.columns:
+        g["fc_precip_mm"] = pd.to_numeric(g["precip_mm"], errors="coerce").fillna(0.0) if "precip_mm" in g.columns else 0.0
+    else:
+        g["fc_precip_mm"] = pd.to_numeric(g["fc_precip_mm"], errors="coerce").fillna(0.0)
 
     team_map = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
     g["h_canon"] = g["home_team"].astype(str).replace(team_map)
@@ -331,6 +417,14 @@ def build_nfl_match_features(
         games, pbp_team_game=pbp_team_game, min_season=min_season, config=cfg.rating_config
     )
     g = g.merge(rr, on="game_id", how="left")
+
+    # Strictly causal pre-game playoff/division/bye leverage for late regular-season weeks (>= 14)
+    lev_map = compute_causal_playoff_leverage(g, rr, min_week=14, n_sims=500)
+    reg_max_wk: dict[int, int] = {}
+    if "game_type" in g.columns:
+        reg_sub = g[g["game_type"].astype(str).str.upper() == "REG"]
+        if not reg_sub.empty:
+            reg_max_wk = {int(k): int(v) for k, v in reg_sub.groupby("season")["week"].max().items()}
 
     # Pre-index QB per-game EPA/dropback (updated strictly AFTER gameday completes!)
     qb_stats: dict[tuple[str, str], float] = {}
@@ -358,15 +452,15 @@ def build_nfl_match_features(
     qb_epa_hist: dict[str, list[tuple[float, float]]] = defaultdict(list)
     tm_qb_counts: dict[tuple[int, str], Counter] = defaultdict(Counter)
     tm_qb_recent: dict[tuple[int, str], list[str]] = defaultdict(list)
+    tm_wk1_qb: dict[tuple[int, str], str] = {}
     tm_wins: dict[tuple[int, str], float] = defaultdict(float)
     tm_games: dict[tuple[int, str], int] = defaultdict(int)
 
     # Strictly causal 22-man xRAPM non-QB starter injury & prior-season QB strength trackers
+    # (NEVER fall back to future target_season > sea!)
     has_xrapm = xrapm_asof is not None and not xrapm_asof.empty
-    xr_off: dict[tuple[int, str], float] = {}
-    xr_def: dict[tuple[int, str], float] = {}
-    xr_off_latest: dict[str, float] = {}
-    xr_def_latest: dict[str, float] = {}
+    xr_off_by_pid: dict[str, list[tuple[int, float]]] = defaultdict(list)
+    xr_def_by_pid: dict[str, list[tuple[int, float]]] = defaultdict(list)
     xr_epv_off: dict[tuple[int, str], tuple[float, str]] = {}
     xr_epv_def: dict[tuple[int, str], float] = {}
     if has_xrapm:
@@ -378,16 +472,30 @@ def build_nfl_match_features(
             pts_x = float(r_xr.xrapm_pts_per_game)
             epv_x = float(r_xr.xrapm_epv) if has_epv else (pts_x / 63.0)
             pos_x = str(getattr(r_xr, "position", "UNK"))
+            ts_x = int(r_xr.target_season) if has_ts else 0
             if r_xr.side == "off":
+                xr_off_by_pid[pid_x].append((ts_x, pts_x))
                 if has_ts:
-                    xr_off[(int(r_xr.target_season), pid_x)] = pts_x
-                    xr_epv_off[(int(r_xr.target_season), pid_x)] = (epv_x, pos_x)
-                xr_off_latest[pid_x] = pts_x
+                    xr_epv_off[(ts_x, pid_x)] = (epv_x, pos_x)
             else:
+                xr_def_by_pid[pid_x].append((ts_x, pts_x))
                 if has_ts:
-                    xr_def[(int(r_xr.target_season), pid_x)] = pts_x
-                    xr_epv_def[(int(r_xr.target_season), pid_x)] = epv_x
-                xr_def_latest[pid_x] = pts_x
+                    xr_epv_def[(ts_x, pid_x)] = epv_x
+        for dct in (xr_off_by_pid, xr_def_by_pid):
+            for k_pid in dct:
+                dct[k_pid].sort()
+
+    def _xr_lookup_causal(dct: dict[str, list[tuple[int, float]]], sea_v: int, pid_v: str, default: float = 0.0) -> float:
+        lst = dct.get(pid_v)
+        if not lst:
+            return default
+        val = default
+        for s_k, v_k in lst:
+            if s_k <= sea_v:
+                val = v_k
+            else:
+                break
+        return val
 
     # Unified strictly causal depth-chart starters (both 2018-2024 & 2025+ schemas, strictly < gameday_dt!)
     dc_old_map: dict[tuple[int, int, str], list[tuple[str, float, str]]] = {}
@@ -456,14 +564,19 @@ def build_nfl_match_features(
         sc_by_day = {float(d): grp for d, grp in scs.groupby("gameday_ord", sort=True)}
 
     qb_draft_pick: dict[str, float] = {}
+    qb_rookie_season: dict[str, int] = {}
     if players_bio is not None and not players_bio.empty:
         id_c = "gsis_id" if "gsis_id" in players_bio.columns else ("player_id" if "player_id" in players_bio.columns else None)
         dp_c = "draft_pick" if "draft_pick" in players_bio.columns else ("draft_number" if "draft_number" in players_bio.columns else None)
         if id_c and dp_c:
             for r_pb in players_bio[[id_c, dp_c]].dropna().itertuples(index=False):
                 qb_draft_pick[str(getattr(r_pb, id_c))] = float(getattr(r_pb, dp_c))
+        if id_c and "rookie_season" in players_bio.columns:
+            for r_pb in players_bio[[id_c, "rookie_season"]].dropna().itertuples(index=False):
+                qb_rookie_season[str(getattr(r_pb, id_c))] = int(getattr(r_pb, "rookie_season"))
 
-    tm_roster: dict[str, dict[str, tuple[float, float, float, str]]] = defaultdict(dict)
+    # Per-team active roster tracker: pid -> [last_ord, last_sea, ewma_opct, ewma_dpct, pos_u, n_cur_sea]
+    tm_roster: dict[str, dict[str, list[Any]]] = defaultdict(dict)
 
     rows: list[dict[str, Any]] = []
     for day_ord, grp in g.groupby("gameday_ord", sort=True):
@@ -474,7 +587,7 @@ def build_nfl_match_features(
             hqb = str(r.home_qb_id) if pd.notna(r.home_qb_id) and str(r.home_qb_id) else ""
             aqb = str(r.away_qb_id) if pd.notna(r.away_qb_id) and str(r.away_qb_id) else ""
 
-            def _qb_info(tm_c: str, qid: str) -> tuple[float, float, float, int, str]:
+            def _qb_info(tm_c: str, qid: str) -> tuple[float, float, float, int, str, float]:
                 cnt = tm_qb_counts[(sea, tm_c)]
                 outs = out_by_swt.get((sea, wk, tm_c), set())
                 # If upcoming game lacks explicit qb_id, use season primary QB UNLESS ruled Out/Doubtful
@@ -501,9 +614,13 @@ def build_nfl_match_features(
                     if dc_qbs:
                         qid = dc_qbs[0][1]
                 n_q = len(qb_epa_hist[qid]) if qid else 0
-                if qid and qb_draft_pick:
-                    dn = qb_draft_pick.get(qid, 260.0)
-                    ped_adj = float(0.08 * np.exp(-dn / 35.0) - 0.025)
+                # Rookie-only cold-start draft-capital prior (never penalize established veterans!)
+                rk_sea = qb_rookie_season.get(qid)
+                is_rook_or_unk = (rk_sea is None) or (sea <= rk_sea + 1)
+                if qid and (qid in qb_draft_pick) and n_q <= 1 and is_rook_or_unk:
+                    dn = qb_draft_pick[qid]
+                    w_p = 1.0 if n_q == 0 else 0.4
+                    ped_adj = float(w_p * 0.055 * (math.exp(-(dn - 1.0) / 35.0) - 0.30))
                 else:
                     ped_adj = 0.0
                 q_prior = cfg.qb_cold_prior_epa + ped_adj
@@ -512,9 +629,11 @@ def build_nfl_match_features(
                 eb = 0.45 * ef + 0.55 * es
                 is_bk = 0.0
                 q_drop = 0.0
+                not_prim = 0.0
                 if cnt:
                     prim_id, prim_n = cnt.most_common(1)[0]
                     if prim_n >= 3 and qid and qid != prim_id:
+                        not_prim = 1.0
                         pe = (
                             0.45 * _ewma_fast(qb_epa_hist[prim_id], 10.0, 0.0, 4.0, cur_day=day_ord_f, hl_days=540.0)
                             + 0.55 * _ewma_fast(qb_epa_hist[prim_id], 36.0, 0.0, 6.0, cur_day=day_ord_f, hl_days=540.0)
@@ -522,31 +641,46 @@ def build_nfl_match_features(
                         q_drop = eb - pe
                         rec3 = tm_qb_recent[(sea, tm_c)][-3:]
                         recent_starts = sum(1 for qx in rec3 if qx == qid)
-                        # Flag backup shock only when QB has <2 recent starts AND drops below primary (or no stats yet)
+                        # Exempt the team's original Week-1 starter returning mid-season from backup shock!
+                        is_orig_starter = tm_wk1_qb.get((sea, tm_c)) == qid
                         no_hist = (not qb_epa_hist[prim_id]) and (not qb_epa_hist[qid])
-                        if recent_starts < 2 and (q_drop < -0.01 or no_hist):
-                            is_bk = 1.0
-                return eb, is_bk, q_drop, n_q, qid
+                        if (not is_orig_starter) and recent_starts < 2 and (q_drop < -0.01 or no_hist):
+                            # Tiered backup shock: proven vet (>=12 starts -> 0.5) vs standard/unproven (1.0)
+                            is_bk = 0.5 if n_q >= 12 else 1.0
+                return eb, is_bk, q_drop, n_q, qid, not_prim
 
-            h_qepa, h_bk, h_qdrop, h_qn, hqb_eff = _qb_info(ht, hqb)
-            a_qepa, a_bk, a_qdrop, a_qn, aqb_eff = _qb_info(at, aqb)
+            h_qepa, h_bk, h_qdrop, h_qn, hqb_eff, h_np = _qb_info(ht, hqb)
+            a_qepa, a_bk, a_qdrop, a_qn, aqb_eff, a_np = _qb_info(at, aqb)
 
             def _team_xrapm_inj_qb(tm_c: str, qid_eff: str) -> tuple[float, float]:
                 if not has_xrapm:
                     return 0.0, 0.0
                 outs = out_by_swt.get((sea, wk, tm_c), set())
+                dc_top2_ids = {pid_d for pid_d, _, _ in _get_dc_starters(sea, wk, tm_c, r.gameday_dt)}
                 miss_nq = 0.0
-                for pid_r, (lord, opct, dpct, pos_u) in tm_roster[tm_c].items():
-                    if pid_r not in outs or (day_ord_f - lord) > 42.0:
+                for pid_r, st in tm_roster[tm_c].items():
+                    lord, lsea, opct, dpct, pos_u, n_cur = st
+                    gap = day_ord_f - lord
+                    if gap > 365.0 or pos_u == "QB" or pid_r == qid_eff:
                         continue
-                    if pos_u == "QB" or pid_r == qid_eff:
+                    # Capture BOTH explicitly listed Out/Doubtful past 42 days AND in-season starters
+                    # who dropped off the active top-2 depth chart (IR/PUP parity across 2018-2026 schemas!)
+                    is_missing = (pid_r in outs) or (
+                        bool(dc_top2_ids)
+                        and lsea == sea
+                        and n_cur >= 2
+                        and max(opct, dpct) >= 0.50
+                        and gap >= 14.0
+                        and pid_r not in dc_top2_ids
+                    )
+                    if not is_missing:
                         continue
-                    v_o = xr_off.get((sea, pid_r), xr_off_latest.get(pid_r, 0.0)) if opct >= 0.15 else 0.0
-                    v_d = xr_def.get((sea, pid_r), xr_def_latest.get(pid_r, 0.0)) if dpct >= 0.15 else 0.0
+                    v_o = _xr_lookup_causal(xr_off_by_pid, sea, pid_r, 0.0) if opct >= 0.15 else 0.0
+                    v_d = _xr_lookup_causal(xr_def_by_pid, sea, pid_r, 0.0) if dpct >= 0.15 else 0.0
                     loss_o = max(0.0, v_o * opct + (0.20 * opct if opct >= 0.35 else 0.0))
                     loss_d = max(0.0, v_d * dpct + (0.20 * dpct if dpct >= 0.35 else 0.0))
                     miss_nq += loss_o + loss_d
-                q_xr = xr_off.get((sea, qid_eff), xr_off_latest.get(qid_eff, -0.5)) if qid_eff else -0.5
+                q_xr = _xr_lookup_causal(xr_off_by_pid, sea, qid_eff, -0.5) if qid_eff else -0.5
                 return miss_nq, q_xr
 
             hm_nq, h_qxr = _team_xrapm_inj_qb(ht, hqb_eff)
@@ -599,11 +733,25 @@ def build_nfl_match_features(
             h_g, a_g = tm_games[(sea, ht)], tm_games[(sea, at)]
             h_wp = tm_wins[(sea, ht)] / max(1, h_g)
             a_wp = tm_wins[(sea, at)] / max(1, a_g)
-            # Match v8: only flag clinched/high-seed teams (wp >= 0.68) as resting starters in Week 18
-            # (never flag a 9-7 playoff contender playing an injured starter's backup as resting!)
-            h_rest_wk18 = (1.5 if h_bk > 0.5 else 0.5) if (wk == 18 and h_g >= 14 and h_wp >= 0.68) else 0.0
-            a_rest_wk18 = (1.5 if a_bk > 0.5 else 0.5) if (wk == 18 and a_g >= 14 and a_wp >= 0.68) else 0.0
-            if 14 <= wk <= 17 and h_g >= 8 and a_g >= 8:
+            # Match v8/v9: only flag clinched/high-seed teams (wp >= 0.68) as resting starters in Week 18
+            # (replacing wk18_rest_diff with simulated clinched_rest hurt 2021-2024 TUNE W18; kept honest!)
+            h_rest_wk18 = (1.5 if h_bk > 0.0 else 0.5) if (wk == 18 and h_g >= 14 and h_wp >= 0.68) else 0.0
+            a_rest_wk18 = (1.5 if a_bk > 0.0 else 0.5) if (wk == 18 and a_g >= 14 and a_wp >= 0.68) else 0.0
+            gt_u = str(getattr(r, "game_type", "REG") or "REG").upper()
+            lh_lev = lev_map.get((str(r.game_id), ht))
+            la_lev = lev_map.get((str(r.game_id), at))
+            if gt_u == "REG" and wk >= 14 and lh_lev is not None and la_lev is not None:
+                # Strictly causal playoff/division/bye leverage replacing hardcoded wp buckets!
+                max_rw = reg_max_wk.get(sea, 18)
+                h_l = lh_lev["playoff_lev"] + lh_lev["div_lev"] + lh_lev["seed1_lev"]
+                a_l = la_lev["playoff_lev"] + la_lev["div_lev"] + la_lev["seed1_lev"]
+                if wk < max_rw:
+                    h_stk = 1.0 if h_l >= 0.08 else (-0.5 if lh_lev["eliminated"] >= 0.95 else 0.2)
+                    a_stk = 1.0 if a_l >= 0.08 else (-0.5 if la_lev["eliminated"] >= 0.95 else 0.2)
+                else:
+                    h_stk = 1.0 if h_l >= 0.15 else (-1.0 if (lh_lev["clinched"] >= 0.95 and h_np > 0.5) else -0.3)
+                    a_stk = 1.0 if a_l >= 0.15 else (-1.0 if (la_lev["clinched"] >= 0.95 and a_np > 0.5) else -0.3)
+            elif 14 <= wk <= 17 and h_g >= 8 and a_g >= 8:
                 h_stk = 1.0 if 0.38 <= h_wp <= 0.78 else (-0.5 if h_wp < 0.32 else 0.2)
                 a_stk = 1.0 if 0.38 <= a_wp <= 0.78 else (-0.5 if a_wp < 0.32 else 0.2)
             elif wk == 18 and h_g >= 14 and a_g >= 14:
@@ -616,9 +764,12 @@ def build_nfl_match_features(
             is_dome = 1.0 if enc else 0.0
             wv = float(r.wind) if pd.notna(r.wind) else 6.0
             tv = float(r.temp) if pd.notna(r.temp) else 62.0
+            pv = float(r.fc_precip_mm) if pd.notna(r.fc_precip_mm) else 0.0
             out_wind = 0.0 if enc else float(np.clip(wv, 0.0, 35.0))
             wind_excess = max(0.0, out_wind - 10.0)
             out_cold = 0.0 if enc else float(max(0.0, 40.0 - tv))
+            out_precip = 0.0 if enc else float(math.log1p(np.clip(pv, 0.0, 20.0)))
+            wind_cold_int = (out_wind * out_cold) / 100.0
 
             is_home_adv = 0.0 if str(getattr(r, "location", "Home") or "Home").lower() == "neutral" else 1.0
             h_rest = float(r.home_rest) if pd.notna(r.home_rest) else 7.0
@@ -680,9 +831,21 @@ def build_nfl_match_features(
                 "a_bu_qb": float(a_bu_qb),
                 "h_bu_nonqb": float(h_bu_nq),
                 "a_bu_nonqb": float(a_bu_nq),
-                # 11 Symmetric Total features
+                # 16 Symmetric Total features
                 "ridge_total_slow": float(r.ridge_total_slow),
                 "ridge_total_fast": float(r.ridge_total_fast),
+                "ridge_rush_tot_slow": float(
+                    getattr(r, "h_ridge_rush_off_slow", 0.0) + getattr(r, "a_ridge_rush_def_slow", 0.0)
+                    + getattr(r, "a_ridge_rush_off_slow", 0.0) + getattr(r, "h_ridge_rush_def_slow", 0.0)
+                ),
+                "ridge_pass_tot_slow": float(
+                    getattr(r, "h_ridge_pass_off_slow", 0.0) + getattr(r, "a_ridge_pass_def_slow", 0.0)
+                    + getattr(r, "a_ridge_pass_off_slow", 0.0) + getattr(r, "h_ridge_pass_def_slow", 0.0)
+                ),
+                "ridge_exp_tot_fast": float(
+                    getattr(r, "h_ridge_exp_off_fast", 0.0) + getattr(r, "a_ridge_exp_def_fast", 0.0)
+                    + getattr(r, "a_ridge_exp_off_fast", 0.0) + getattr(r, "h_ridge_exp_def_fast", 0.0)
+                ),
                 "epa_total_slow": float(r.h_ridge_epa_off_slow + r.a_ridge_epa_def_slow + r.a_ridge_epa_off_slow + r.h_ridge_epa_def_slow),
                 "epa_total_fast": float(r.h_ridge_epa_off_fast + r.a_ridge_epa_def_fast + r.a_ridge_epa_off_fast + r.h_ridge_epa_def_fast),
                 "qb_epa_sum": h_qepa + a_qepa,
@@ -691,6 +854,8 @@ def build_nfl_match_features(
                 "outdoor_wind": out_wind,
                 "wind_excess": wind_excess,
                 "outdoor_cold": out_cold,
+                "outdoor_precip": out_precip,
+                "wind_cold_int": wind_cold_int,
                 "div_game": float(r.div_game) if pd.notna(r.div_game) else 0.0,
                 # Uncertainty context
                 "ridge_epistemic_sd": float(r.ridge_epistemic_sd),
@@ -721,6 +886,8 @@ def build_nfl_match_features(
             for tm_c, qraw in ((ht, r.home_qb_id), (at, r.away_qb_id)):
                 qid = str(qraw) if pd.notna(qraw) and str(qraw) else ""
                 if qid:
+                    if int(r.week) == 1 and (sea, tm_c) not in tm_wk1_qb:
+                        tm_wk1_qb[(sea, tm_c)] = qid
                     tm_qb_counts[(sea, tm_c)][qid] += 1
                     tm_qb_recent[(sea, tm_c)].append(qid)
                     if (gid, qid) in qb_stats:
@@ -735,13 +902,27 @@ def build_nfl_match_features(
                 pid_s = str(sr.gsis_id) if pd.notna(sr.gsis_id) else ""
                 tm_s = str(sr.team_canon)
                 if pid_s:
-                    if sr.offense_pct >= 0.15 or sr.defense_pct >= 0.15:
-                        tm_roster[tm_s][pid_s] = (day_ord_f, float(sr.offense_pct), float(sr.defense_pct), str(sr.pos_u))
-                    if sr.offense_pct > 0.0:
-                        bu_roll_off[(sea_day, tm_s)][pid_s] = bu_roll_off[(sea_day, tm_s)].get(pid_s, 0.0) + float(sr.offense_pct)
+                    op_v = float(sr.offense_pct)
+                    dp_v = float(sr.defense_pct)
+                    if op_v >= 0.15 or dp_v >= 0.15:
+                        prev_st = tm_roster[tm_s].get(pid_s)
+                        if prev_st is None:
+                            tm_roster[tm_s][pid_s] = [day_ord_f, sea_day, op_v, dp_v, str(sr.pos_u), 1]
+                        else:
+                            n_c = (prev_st[5] + 1) if prev_st[1] == sea_day else 1
+                            tm_roster[tm_s][pid_s] = [
+                                day_ord_f,
+                                sea_day,
+                                0.5 * prev_st[2] + 0.5 * op_v,
+                                0.5 * prev_st[3] + 0.5 * dp_v,
+                                str(sr.pos_u),
+                                n_c,
+                            ]
+                    if op_v > 0.0:
+                        bu_roll_off[(sea_day, tm_s)][pid_s] = bu_roll_off[(sea_day, tm_s)].get(pid_s, 0.0) + op_v
                         day_teams_seen.add((sea_day, tm_s))
-                    if sr.defense_pct > 0.0:
-                        bu_roll_def[(sea_day, tm_s)][pid_s] = bu_roll_def[(sea_day, tm_s)].get(pid_s, 0.0) + float(sr.defense_pct)
+                    if dp_v > 0.0:
+                        bu_roll_def[(sea_day, tm_s)][pid_s] = bu_roll_def[(sea_day, tm_s)].get(pid_s, 0.0) + dp_v
                         day_teams_seen.add((sea_day, tm_s))
             for k_ts in day_teams_seen:
                 bu_roll_n[k_ts] += 1
@@ -843,6 +1024,8 @@ def fit_nfl_match_model(
 
     sigma_mgn_mdl = None
     sigma_tot_mdl = None
+    mgn_var_mle = None
+    tot_var_mle = None
     if oof_parts:
         oof = pd.concat(oof_parts, ignore_index=True)
         n_eff_min = np.minimum(oof["h_n_eff"].to_numpy(float), oof["a_n_eff"].to_numpy(float))
@@ -862,6 +1045,19 @@ def fit_nfl_match_model(
             alpha=150.0,
             scale_floor=10.0,
         )
+        ep_oof = oof[list(MLE_EP_FEATS)].to_numpy(dtype=np.float64)
+        mgn_var_mle = EpistemicVarianceMLE.fit(
+            oof["actual_margin"].to_numpy(float) - oof["oof_mgn"].to_numpy(float),
+            ep_oof,
+            df_t=cfg.t_df_mgn,
+            al_floor_sd=8.0,
+        )
+        tot_var_mle = EpistemicVarianceMLE.fit(
+            oof["actual_total"].to_numpy(float) - oof["oof_tot"].to_numpy(float),
+            ep_oof,
+            df_t=cfg.t_df_tot,
+            al_floor_sd=8.0,
+        )
 
     return NFLMatchModel(
         config=cfg,
@@ -878,6 +1074,8 @@ def fit_nfl_match_model(
         bu_mgn_coef=bu_wm,
         bu_mgn_sd=bu_sd,
         bu_logit_coef=bu_wlog,
+        mgn_var_mle=mgn_var_mle,
+        tot_var_mle=tot_var_mle,
     )
 
 

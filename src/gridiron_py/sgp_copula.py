@@ -231,27 +231,22 @@ def _compute_pit_z_and_events(
     else:
         line = np.maximum(0.5, np.round(pred - 0.5) + 0.5)
 
-    # Mid-point CDF u = P(Y < y) + 0.5*P(Y == y) via exact head distribution
+    # Mid-point CDF u = P(Y < y) + 0.5*P(Y == y) via exact PropHead distribution (guaranteed parity!)
     if head.dist == "negbin":
-        p_gt_y = np.array([negbin_over_prob(pred[i], head.nb_r, y[i]) for i in range(len(y))])
-        p_ge_y = np.array([negbin_over_prob(pred[i], head.nb_r, y[i] - 0.5) for i in range(len(y))])
+        p_gt_y = np.array([float(head.predict_over_prob(pred[i:i+1], sig[i:i+1], float(y[i]))[0]) for i in range(len(y))])
+        p_ge_y = np.array([float(head.predict_over_prob(pred[i:i+1], sig[i:i+1], float(y[i] - 0.5))[0]) for i in range(len(y))])
         u = np.clip(1.0 - 0.5 * (p_gt_y + p_ge_y), 0.005, 0.995)
-        p_over = np.array([negbin_over_prob(pred[i], head.nb_r, line[i]) for i in range(len(y))])
-    elif head.dist == "normal_gamma":
-        p_gt_y = np.array([normal_gamma_over_prob(pred[i], sig[i], y[i], w_norm=0.50, p_zero=0.0) for i in range(len(y))])
+        p_over = np.array([float(head.predict_over_prob(pred[i:i+1], sig[i:i+1], float(line[i]))[0]) for i in range(len(y))])
+    elif head.dist in ("gamma", "weibull", "normal_gamma"):
+        p_gt_y = np.array([float(head.predict_over_prob(pred[i:i+1], sig[i:i+1], float(y[i]))[0]) for i in range(len(y))])
         u = np.clip(1.0 - p_gt_y, 0.005, 0.995)
-        p_over = np.array([normal_gamma_over_prob(pred[i], sig[i], line[i], w_norm=0.50, p_zero=0.0) for i in range(len(y))])
-    elif head.dist == "gamma":
-        pz = head.p_zero_base * np.exp(-np.maximum(0.0, pred) / 25.0)
-        p_gt_y = np.array([gamma_over_prob(pred[i], sig[i], y[i], p_zero=pz[i]) for i in range(len(y))])
-        u = np.clip(1.0 - p_gt_y, 0.005, 0.995)
-        p_over = np.array([gamma_over_prob(pred[i], sig[i], line[i], p_zero=pz[i]) for i in range(len(y))])
+        p_over = np.array([float(head.predict_over_prob(pred[i:i+1], sig[i:i+1], float(line[i]))[0]) for i in range(len(y))])
     else:
         u = np.clip(norm.cdf((y - pred) / np.maximum(1.0, sig)), 0.005, 0.995)
-        p_over = np.array([normal_over_prob(pred[i], sig[i], line[i]) for i in range(len(y))])
+        p_over = np.array([float(head.predict_over_prob(pred[i:i+1], sig[i:i+1], float(line[i]))[0]) for i in range(len(y))])
 
     z = np.clip(norm.ppf(u), -3.2, 3.2)
-    return z, np.clip(p_over, 0.01, 0.99), (y > line).astype(np.float64)
+    return z, np.clip(p_over, 0.005, 0.995), (y > line).astype(np.float64)
 
 
 def _build_game_slot_panel(

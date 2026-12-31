@@ -5,6 +5,7 @@ pre-game Sportsbet / Betfair CLV across NBA and NFL from one shared JSONL schema
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import pathlib
 from typing import Any
@@ -105,6 +106,7 @@ def fetch_espn_nfl_scoreboard_and_inactives(
         return {"games": games_info, "inactives_by_team": inactives_by_team, "injuries_by_team": injuries_by_team}
 
     now_utc = pd.Timestamp.now("UTC")
+    parsed_events: list[tuple[str, str, str, Any, float | None]] = []
     for ev in payload.get("events", []):
         ev_id = str(ev.get("id", ""))
         comps = ev.get("competitions", [])
@@ -124,45 +126,72 @@ def fetch_espn_nfl_scoreboard_and_inactives(
                 away_t = abb
         if not home_t or not away_t:
             continue
+        parsed_events.append((ev_id, away_t, home_t, kick_ts, mins_to_kick))
 
-        inactives_confirmed = False
-        # Pull game summary for injury reports & T-90m inactives for all current-week fixtures (<= 7 days)
-        if ev_id and mins_to_kick is not None and -60.0 <= mins_to_kick <= 10080.0:
+    # Parallelize ESPN summary fetches for current-week fixtures (<= 7 days) with strict 15s deadline
+    to_fetch = [
+        ev_id for (ev_id, _, _, _, mtk) in parsed_events
+        if ev_id and mtk is not None and -60.0 <= mtk <= 10080.0
+    ]
+    summaries: dict[str, dict[str, Any]] = {}
+    if to_fetch:
+        def _fetch_one(eid: str) -> tuple[str, dict[str, Any] | None]:
             try:
                 sr = requests.get(
                     "https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary",
-                    params={"event": ev_id},
-                    timeout=timeout,
+                    params={"event": eid},
+                    timeout=min(timeout, 8),
                 )
                 if sr.status_code == 200:
-                    sdata = sr.json()
-                    for inj_blk in sdata.get("injuries", []):
-                        t_abb = str(inj_blk.get("team", {}).get("abbreviation", "")).upper()
-                        t_abb = _ESPN_TEAM_MAP.get(t_abb, t_abb)
-                        if not t_abb:
-                            continue
-                        injuries_by_team.setdefault(t_abb, {})
-                        inactives_by_team.setdefault(t_abb, set())
-                        for item in inj_blk.get("injuries", []):
-                            ath = item.get("athlete", {})
-                            pname = str(ath.get("displayName", "")).strip()
-                            st_txt = str(item.get("status", "")).strip()
-                            if pname:
-                                injuries_by_team[t_abb][pname.lower()] = st_txt
-                                if _norm_status(st_txt) in ("out", "inactive", "ir"):
-                                    inactives_by_team[t_abb].add(pname.lower())
-                    # Official T-90m inactives list (when published near kickoff)
-                    for ro_blk in sdata.get("rosters", []):
-                        t_abb = str(ro_blk.get("team", {}).get("abbreviation", "")).upper()
-                        t_abb = _ESPN_TEAM_MAP.get(t_abb, t_abb)
-                        for p_item in ro_blk.get("roster", []):
-                            if str(p_item.get("status", {}).get("type", "")).lower() == "inactive":
-                                inactives_confirmed = True
-                                pname = str(p_item.get("athlete", {}).get("displayName", "")).strip()
-                                if pname and t_abb:
-                                    inactives_by_team.setdefault(t_abb, set()).add(pname.lower())
+                    return eid, sr.json()
             except Exception:
                 pass
+            return eid, None
+
+        pool = ThreadPoolExecutor(max_workers=min(8, len(to_fetch)))
+        try:
+            futs = [pool.submit(_fetch_one, eid) for eid in to_fetch]
+            for fut in as_completed(futs, timeout=15.0):
+                try:
+                    eid, sdata = fut.result()
+                    if sdata is not None:
+                        summaries[eid] = sdata
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    for ev_id, away_t, home_t, kick_ts, mins_to_kick in parsed_events:
+        inactives_confirmed = False
+        sdata = summaries.get(ev_id)
+        if sdata is not None:
+            for inj_blk in sdata.get("injuries", []):
+                t_abb = str(inj_blk.get("team", {}).get("abbreviation", "")).upper()
+                t_abb = _ESPN_TEAM_MAP.get(t_abb, t_abb)
+                if not t_abb:
+                    continue
+                injuries_by_team.setdefault(t_abb, {})
+                inactives_by_team.setdefault(t_abb, set())
+                for item in inj_blk.get("injuries", []):
+                    ath = item.get("athlete", {})
+                    pname = str(ath.get("displayName", "")).strip()
+                    st_txt = str(item.get("status", "")).strip()
+                    if pname:
+                        injuries_by_team[t_abb][pname.lower()] = st_txt
+                        if _norm_status(st_txt) in ("out", "inactive", "ir"):
+                            inactives_by_team[t_abb].add(pname.lower())
+            # Official T-90m inactives list (when published near kickoff)
+            for ro_blk in sdata.get("rosters", []):
+                t_abb = str(ro_blk.get("team", {}).get("abbreviation", "")).upper()
+                t_abb = _ESPN_TEAM_MAP.get(t_abb, t_abb)
+                for p_item in ro_blk.get("roster", []):
+                    if str(p_item.get("status", {}).get("type", "")).lower() == "inactive":
+                        inactives_confirmed = True
+                        pname = str(p_item.get("athlete", {}).get("displayName", "")).strip()
+                        if pname and t_abb:
+                            inactives_by_team.setdefault(t_abb, set()).add(pname.lower())
 
         games_info[(away_t, home_t)] = {
             "espn_event_id": ev_id,

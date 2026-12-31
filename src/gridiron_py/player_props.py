@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
+from scipy.special import expit
 
 from .distributions import (
     HeteroscedasticSigmaModel,
@@ -38,6 +39,8 @@ from .distributions import (
     normal_gamma_over_prob,
     normal_over_prob,
     student_t_over_prob,
+    weibull_crps,
+    weibull_over_prob,
 )
 from .evaluation import binary_logloss, calibration_diagnostics, negbin_crps, normal_crps, paired_bootstrap_diff
 from .weather import is_stadium_enclosed
@@ -45,7 +48,7 @@ from .weather import is_stadium_enclosed
 PROP_SPECS: dict[str, dict[str, Any]] = {
     "passing_yards": {"positions": ("QB",), "min_prev_games": 2, "kind": "continuous", "dist": "normal", "floor_sd": 25.0},
     "passing_tds": {"positions": ("QB",), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.5},
-    "rushing_yards": {"positions": ("RB", "QB"), "min_prev_games": 2, "kind": "continuous", "dist": "gamma", "floor_sd": 8.0},
+    "rushing_yards": {"positions": ("RB", "QB"), "min_prev_games": 2, "kind": "continuous", "dist": "weibull", "floor_sd": 8.0},
     "receiving_yards": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "continuous", "dist": "gamma", "floor_sd": 8.0},
     "receptions": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.6},
     "anytime_td": {"positions": ("RB", "WR", "TE", "QB"), "min_prev_games": 2, "kind": "binary", "dist": "bernoulli", "floor_sd": 0.0},
@@ -220,7 +223,7 @@ ANYTIME_TD_COLS: tuple[str, ...] = (
 )
 
 DEFAULT_SIGMA_EXTRA_COLS: tuple[str, ...] = ("snap_ewma_fast", "outdoor_wind", "script_total")
-PASS_SIGMA_EXTRA_COLS: tuple[str, ...] = ("wind_cap20", "script_total")
+PASS_SIGMA_EXTRA_COLS: tuple[str, ...] = ("wind_cap20", "script_total", "self_questionable")
 RUSH_SIGMA_EXTRA_COLS: tuple[str, ...] = ("snap_ewma_fast", "outdoor_wind", "script_total", "role_surge_abs", "rb1_inj_promo")
 
 _OL_POSITIONS: frozenset[str] = frozenset({"T", "OT", "LT", "RT", "G", "OG", "LG", "RG", "C", "OL"})
@@ -310,6 +313,58 @@ SHARED_CONTEXT_COLS: tuple[str, ...] = (
 
 FEATURE_COLS = SHARED_CONTEXT_COLS
 
+# Pruned RB rushing feature set (drops 15 pure QB/WR noise cols; keeps pos_is_qb for qb_rush_fallback,
+# adds lightly-shrunk clean EWMAs, script-adjusted volume, carry-share RB1 override, and Q+DNP flag)
+_RUSH_PRUNE_NOISE: frozenset[str] = frozenset({
+    "att_ewma_fast", "att_ewma_slow", "rz_pass_att_ewma", "ypa_ewma",
+    "pass_epa_att_ewma", "cpoe_ewma", "ngs_ttt_ewma", "qb_scrambles_ewma",
+    "rec_adot_ewma", "deep_tgt_ewma", "ngs_sep_ewma", "ngs_yac_oe_ewma",
+    "pos_is_rb", "pos_is_wr", "pos_is_te",
+})
+RUSH_YARDS_COLS: tuple[str, ...] = (
+    "rushing_yards_fast",
+    "rushing_yards_slow",
+    *("opp_rush_allow" if c == "opp_allow_ewma" else c for c in SHARED_CONTEXT_COLS if c not in _RUSH_PRUNE_NOISE),
+    *RUSH_EXTRA_COLS,
+    "ry_clean_fast",
+    "car_clean_fast",
+    "exp_ry_script",
+    "is_eff_rb1_v2",
+    "self_q_dnp",
+    # Multiplicative script / trench / defense x carry-share physics + Q1-injury-exit clean RB history
+    "script_spread_x_cshare",
+    "exp_carries_script",
+    "ol_f7_x_cshare",
+    "opp_rdef_x_cshare",
+    "car_clean_l2",
+    "car_clean_l3",
+    "ry_clean_l3",
+    "csh_clean_l2",
+    "exp_ry_clean_script",
+)
+
+# Strictly causal carry-efficiency features for E[Carries] x E[YPC] rushing decomposition (subset of RUSH_YARDS_COLS)
+RUSH_YPC_COLS: tuple[str, ...] = (
+    "ypc_ewma",
+    "ngs_ryoe_ewma",
+    "tm_ol_xrapm_rush",
+    "opp_f7_xrapm_rush",
+    "ol_vs_f7_xrapm_rush",
+    "opp_ridge_rush_def",
+    "opp_ridge_pts_def",
+    "opp_rush_allow",
+    "team_qb_epa",
+    "team_qb_is_backup",
+    "tm_proe_ewma",
+    "is_home",
+    "is_dome",
+    "outdoor_cold",
+    "player_age",
+    "draft_pedigree",
+    "carry_ewma_slow",
+    "rushing_yards_slow",
+)
+
 POS_PRIORS: dict[str, dict[str, float]] = {
     "QB": {"passing_yards": 225.0, "passing_tds": 1.35, "rushing_yards": 18.0, "receiving_yards": 0.0, "receptions": 0.0, "anytime_td": 0.14},
     "RB": {"passing_yards": 0.0, "passing_tds": 0.0, "rushing_yards": 42.0, "receiving_yards": 16.0, "receptions": 2.0, "anytime_td": 0.34},
@@ -330,6 +385,7 @@ class NFLPropConfig:
     w_lin: float = 0.35
     w_lgb: float = 0.35
     w_cb: float = 0.30
+    use_oof_nnls: bool = True        # Fit scale-invariant OOF simplex weights per prop (excl. passing_tds)
     script_source: str = "model"     # "model" (market_free=True), "none" (market_free=True), "market" (market_free=False)
 
 
@@ -350,6 +406,69 @@ class _ScalarEWMA:
     def update(self, val: float) -> None:
         self.w_sum = self.decay * self.w_sum + 1.0
         self.v_sum = self.decay * self.v_sum + val
+
+
+def compute_gamma_p_zero(
+    mu: float | np.ndarray,
+    *,
+    p_zero_base: float = 0.0,
+    pz_intercept: float | None = None,
+    pz_slope: float | None = None,
+) -> np.ndarray:
+    """Shared Gamma zero-mass probability P(Y == 0 | mu) used identically by player_props & sgp_copula."""
+    m = np.maximum(0.0, np.asarray(mu, dtype=np.float64))
+    if pz_intercept is not None and pz_slope is not None:
+        return np.clip(expit(float(pz_intercept) + float(pz_slope) * np.log1p(m)), 0.0, 0.50)
+    return np.clip(float(p_zero_base) * np.exp(-m / 20.0), 0.0, 0.45)
+
+
+def _fit_oof_logistic_p_zero(y: np.ndarray, mu: np.ndarray, *, l2: float = 1.0) -> tuple[float, float]:
+    """Fit 2-parameter L2-regularized OOF logistic P(y <= 0 | mu) = expit(a + b * log1p(mu)) with b <= 0."""
+    z_ind = (np.asarray(y, dtype=np.float64) <= 0.0).astype(np.float64)
+    x = np.log1p(np.maximum(0.0, np.asarray(mu, dtype=np.float64)))
+    p0 = float(np.clip(np.mean(z_ind), 1e-4, 0.5))
+    a0 = math.log(p0 / (1.0 - p0))
+
+    def obj(ab: np.ndarray) -> tuple[float, np.ndarray]:
+        eta = np.clip(ab[0] + ab[1] * x, -20.0, 20.0)
+        p = expit(eta)
+        nll = -np.sum(z_ind * np.log(np.clip(p, 1e-12, 1.0)) + (1.0 - z_ind) * np.log(np.clip(1.0 - p, 1e-12, 1.0)))
+        d = p - z_ind
+        return float(nll + 0.5 * l2 * (ab[1] ** 2)), np.array([float(np.sum(d)), float(np.dot(d, x) + l2 * ab[1])])
+
+    res = minimize(obj, np.array([a0, -1.0]), jac=True, method="L-BFGS-B", bounds=[(-10.0, 8.0), (-10.0, 0.0)])
+    return float(res.x[0]), float(res.x[1])
+
+
+def _fit_oof_simplex_weights(
+    P_oof: np.ndarray,
+    y_oof: np.ndarray,
+    *,
+    kind: str,
+    l2_norm: float = 0.005,
+) -> tuple[float, float, float]:
+    """Fit scale-invariant non-negative simplex weights summing to 1 on OOF family predictions."""
+    k = P_oof.shape[1]
+    u = np.ones(k, dtype=np.float64) / k
+    if kind == "binary":
+        def obj(w: np.ndarray) -> float:
+            p = np.clip(P_oof @ w, 1e-5, 1.0 - 1e-5)
+            return float(np.mean(binary_logloss(y_oof, p)) + l2_norm * np.sum((w - u) ** 2))
+    else:
+        v = max(1e-4, float(np.var(y_oof)))
+        def obj(w: np.ndarray) -> float:
+            r = P_oof @ w - y_oof
+            return float(np.mean(r * r) / v + l2_norm * np.sum((w - u) ** 2))
+
+    res = minimize(
+        obj, u, method="SLSQP",
+        bounds=[(0.0, 1.0)] * k,
+        constraints=[{"type": "eq", "fun": lambda w: np.sum(w) - 1.0}],
+    )
+    w = np.clip(res.x, 0.0, 1.0)
+    s = float(np.sum(w))
+    w = (w / s) if s > 1e-9 else u
+    return float(w[0]), float(w[1]), float(w[2])
 
 
 @dataclass
@@ -374,6 +493,21 @@ class PropHead:
     p_zero_base: float = 0.0
     qb_rush_fallback: bool = False
     sigma_extra_cols: tuple[str, ...] = DEFAULT_SIGMA_EXTRA_COLS
+    pz_intercept: float | None = None
+    pz_slope: float | None = None
+    # Optional E[Carries] x E[YPC] decomposition head (blended on rushing_yards for RBs)
+    decomp_w: float = 0.0
+    decomp_car_coef: np.ndarray | None = None
+    decomp_car_intercept: float = 0.0
+    decomp_car_mu: np.ndarray | None = None
+    decomp_car_sd: np.ndarray | None = None
+    decomp_car_lgb: Any = None
+    decomp_car_cb: Any = None
+    decomp_ypc_idx: tuple[int, ...] = ()
+    decomp_ypc_coef: np.ndarray | None = None
+    decomp_ypc_intercept: float = 4.2
+    decomp_ypc_mu: np.ndarray | None = None
+    decomp_ypc_sd: np.ndarray | None = None
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         Xs = np.nan_to_num((X - self.feat_mu) / self.feat_sd, nan=0.0)
@@ -401,6 +535,34 @@ class PropHead:
             acc = acc + self.w_cb * np.maximum(0.0, self.catboost_model.predict(X))
             total_w += self.w_cb
         out = np.maximum(0.0, acc / max(1e-9, total_w))
+
+        # Optional E[Carries] x E[YPC] physical decomposition blend (e.g., 50% on rushing_yards)
+        if (
+            self.decomp_w > 0.0
+            and self.decomp_car_coef is not None
+            and self.decomp_car_mu is not None
+            and self.decomp_car_sd is not None
+            and self.decomp_ypc_coef is not None
+            and self.decomp_ypc_mu is not None
+            and self.decomp_ypc_sd is not None
+            and self.decomp_ypc_idx
+        ):
+            Xcs = np.nan_to_num((X - self.decomp_car_mu) / self.decomp_car_sd, nan=0.0)
+            pc_l = np.maximum(0.0, self.decomp_car_intercept + Xcs @ self.decomp_car_coef)
+            c_acc = 0.50 * pc_l
+            c_tw = 0.50
+            if self.decomp_car_lgb is not None:
+                c_acc = c_acc + 0.25 * np.maximum(0.0, self.decomp_car_lgb.predict(X))
+                c_tw += 0.25
+            if self.decomp_car_cb is not None:
+                c_acc = c_acc + 0.25 * np.maximum(0.0, self.decomp_car_cb.predict(X))
+                c_tw += 0.25
+            e_car = np.maximum(0.0, c_acc / max(1e-9, c_tw))
+            Xy = X[:, list(self.decomp_ypc_idx)]
+            Xys = np.nan_to_num((Xy - self.decomp_ypc_mu) / self.decomp_ypc_sd, nan=0.0)
+            e_ypc = np.clip(self.decomp_ypc_intercept + Xys @ self.decomp_ypc_coef, 2.8, 6.2)
+            out = (1.0 - self.decomp_w) * out + self.decomp_w * np.maximum(0.0, e_car * e_ypc)
+
         if self.qb_rush_fallback and "pos_is_qb" in self.feature_cols:
             qb_idx = self.feature_cols.index("pos_is_qb")
             is_qb = X[:, qb_idx] > 0.5
@@ -415,11 +577,24 @@ class PropHead:
             return self.sigma_model.predict(mu, n_prev, extra)
         return np.full(len(mu), self.resid_sd, dtype=np.float64)
 
+    def compute_p_zero(self, mu: float | np.ndarray) -> np.ndarray:
+        if self.dist not in ("gamma", "weibull"):
+            return np.zeros_like(np.asarray(mu, dtype=np.float64), dtype=np.float64)
+        return compute_gamma_p_zero(
+            mu,
+            p_zero_base=self.p_zero_base,
+            pz_intercept=self.pz_intercept,
+            pz_slope=self.pz_slope,
+        )
+
     def predict_over_prob(self, mu: np.ndarray, sigma: np.ndarray, line: float) -> np.ndarray:
         if self.dist == "negbin":
             return negbin_over_prob(mu, self.nb_r, line)
+        if self.dist == "weibull":
+            pz_i = self.compute_p_zero(mu)
+            return weibull_over_prob(mu, sigma, line, p_zero=pz_i)
         if self.dist == "gamma":
-            pz_i = np.clip(self.p_zero_base * np.exp(-np.maximum(0.0, mu) / 20.0), 0.0, 0.45)
+            pz_i = self.compute_p_zero(mu)
             return gamma_over_prob(mu, sigma, line, p_zero=pz_i)
         if self.dist == "normal_gamma":
             return normal_gamma_over_prob(mu, sigma, line, w_norm=0.50, p_zero=0.0)
@@ -451,6 +626,8 @@ def predict_over_prob(
     """Return calibrated P(stat > line) clipped to [0.005, 0.995]."""
     if dist == "negbin":
         return float(negbin_over_prob(pred_mu, nb_r, line))
+    if dist == "weibull":
+        return float(weibull_over_prob(pred_mu, pred_sd, line, p_zero=p_zero))
     if dist == "gamma":
         return float(gamma_over_prob(pred_mu, pred_sd, line, p_zero=p_zero))
     if dist == "normal_gamma":
@@ -588,7 +765,7 @@ def _prop_feature_cols(prop: str) -> tuple[str, ...]:
     if prop == "anytime_td":
         return ANYTIME_TD_COLS
     if prop == "rushing_yards":
-        return (f"{prop}_fast", f"{prop}_slow", *SHARED_CONTEXT_COLS, *RUSH_EXTRA_COLS)
+        return RUSH_YARDS_COLS
     return (f"{prop}_fast", f"{prop}_slow", *SHARED_CONTEXT_COLS)
 
 
@@ -603,6 +780,8 @@ def _prop_feature_matrix(df: pd.DataFrame, prop: str) -> np.ndarray:
         return df[list(RECEPTIONS_COLS)].to_numpy(dtype=np.float64)
     if prop == "anytime_td":
         return df[list(ANYTIME_TD_COLS)].to_numpy(dtype=np.float64)
+    if prop == "rushing_yards":
+        return df[list(RUSH_YARDS_COLS)].to_numpy(dtype=np.float64)
     opp_col = {
         "passing_yards": "opp_pass_allow",
         "passing_tds": "opp_pass_td_allow",
@@ -616,8 +795,6 @@ def _prop_feature_matrix(df: pd.DataFrame, prop: str) -> np.ndarray:
         f"{prop}_slow",
         *(opp_col if c == "opp_allow_ewma" else c for c in SHARED_CONTEXT_COLS),
     ]
-    if prop == "rushing_yards":
-        cols.extend(RUSH_EXTRA_COLS)
     return df[cols].to_numpy(dtype=np.float64)
 
 
@@ -689,6 +866,89 @@ def build_unified_rb_depth_lookup(
     return out
 
 
+def build_unified_starter_depth_lookup(
+    depth_charts: pd.DataFrame | None,
+    games: pd.DataFrame,
+) -> dict[tuple[str, str, str], dict[str, float]]:
+    """Causal multi-position (QB, RB, WR, TE) starter-score lookup unified across 2018-2024 & 2025-2026.
+
+    Returns ``{(game_id, team_canon, pos): {gsis_id: starter_score}}`` where ``starter_score`` is
+    in ``[0.0, 1.0]`` with exact cross-era WR parity (2018-2024 ``depth_team==1`` averages 2.45 WRs/team;
+    2025-2026 ``pos_rank <= 2 -> 1.0, pos_rank == 3 -> 0.5`` averages 2.50 WRs/team).
+    """
+    if depth_charts is None or depth_charts.empty:
+        return {}
+    team_map = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
+    valid_pos = {"QB", "RB", "WR", "TE"}
+    g = games[["game_id", "season", "week", "gameday", "home_team", "away_team"]].drop_duplicates("game_id").copy()
+    g["gameday_dt"] = pd.to_datetime(g["gameday"], errors="coerce").dt.normalize()
+    g["h_canon"] = g["home_team"].astype(str).replace(team_map)
+    g["a_canon"] = g["away_team"].astype(str).replace(team_map)
+    out: dict[tuple[str, str, str], dict[str, float]] = {}
+
+    if "season" in depth_charts.columns and "depth_position" in depth_charts.columns:
+        dc_old = depth_charts[depth_charts["season"].notna()].copy()
+        if not dc_old.empty:
+            dc_old["pos_u"] = dc_old["depth_position"].astype(str).str.upper()
+            dc_old = dc_old[dc_old["pos_u"].isin(valid_pos) & dc_old["gsis_id"].notna()].copy()
+            dc_old["season"] = dc_old["season"].astype(int)
+            dc_old["week"] = pd.to_numeric(dc_old["week"], errors="coerce")
+            dc_old["depth_num"] = pd.to_numeric(dc_old["depth_team"], errors="coerce")
+            dc_old["team_canon"] = dc_old["club_code"].astype(str).replace(team_map)
+            dc_old = dc_old.dropna(subset=["week", "depth_num"]).groupby(
+                ["season", "week", "team_canon", "pos_u", "gsis_id"], as_index=False
+            )["depth_num"].min()
+            old_idx: dict[tuple[int, int, str, str], dict[str, float]] = defaultdict(dict)
+            for r in dc_old.itertuples(index=False):
+                old_idx[(int(r.season), int(r.week), str(r.team_canon), str(r.pos_u))][str(r.gsis_id)] = (
+                    1.0 if int(r.depth_num) == 1 else 0.0
+                )
+            for r in g[g["season"] <= 2024].itertuples(index=False):
+                for tm in (str(r.h_canon), str(r.a_canon)):
+                    for p in valid_pos:
+                        d = old_idx.get((int(r.season), int(r.week), tm, p))
+                        if d:
+                            out[(str(r.game_id), tm, p)] = d
+
+    if "dt" in depth_charts.columns and "pos_abb" in depth_charts.columns:
+        dc_new = depth_charts[depth_charts["dt"].notna()].copy()
+        if not dc_new.empty:
+            dc_new["pos_u"] = dc_new["pos_abb"].astype(str).str.upper()
+            dc_new = dc_new[
+                dc_new["pos_u"].isin(valid_pos) & dc_new["gsis_id"].notna() & dc_new["pos_rank"].notna()
+            ][["dt", "team", "pos_u", "gsis_id", "pos_rank"]].copy()
+            dc_new["dt_ts"] = pd.to_datetime(dc_new["dt"], errors="coerce", utc=True).dt.tz_localize(None)
+            dc_new["team_canon"] = dc_new["team"].astype(str).replace(team_map)
+            dc_new["pos_rank"] = pd.to_numeric(dc_new["pos_rank"], errors="coerce")
+            dc_new = dc_new.dropna(subset=["dt_ts", "pos_rank"]).sort_values("dt_ts")
+            by_tm_pos = {(tm, p): grp for (tm, p), grp in dc_new.groupby(["team_canon", "pos_u"])}
+            for r in g[g["season"] >= 2025].itertuples(index=False):
+                gdt = r.gameday_dt
+                if pd.isna(gdt):
+                    continue
+                for tm in (str(r.h_canon), str(r.a_canon)):
+                    for p in valid_pos:
+                        grp = by_tm_pos.get((tm, p))
+                        if grp is None:
+                            continue
+                        prior = grp[grp["dt_ts"] < gdt]
+                        if prior.empty:
+                            continue
+                        last_dt = prior["dt_ts"].iloc[-1]
+                        snap = prior[prior["dt_ts"] == last_dt]
+                        if p == "WR":
+                            out[(str(r.game_id), tm, p)] = {
+                                str(gid): (1.0 if int(rk) <= 2 else (0.5 if int(rk) == 3 else 0.0))
+                                for gid, rk in zip(snap["gsis_id"], snap["pos_rank"])
+                            }
+                        else:
+                            out[(str(r.game_id), tm, p)] = {
+                                str(gid): (1.0 if int(rk) == 1 else 0.0)
+                                for gid, rk in zip(snap["gsis_id"], snap["pos_rank"])
+                            }
+    return out
+
+
 def _extract_player_feature_dict(
     *,
     game_id: str,
@@ -737,23 +997,70 @@ def _extract_player_feature_dict(
     pk_s: float,
     tm_rb_car_hist: dict[str, list[float]] | None = None,
     rb_dc_map: dict[str, int] | None = None,
+    pos_starter_map: dict[str, float] | None = None,
     ol_xr_rush: float = 0.0,
     f7_xr_rush: float = 0.0,
 ) -> dict[str, Any]:
     st = p_state.get(pid)
     pp = POS_PRIORS[pos]
+    out_pids = out_by_swt.get((season, week, tm), set())
+    dped = bio_draft.get(pid, 0.18)
+    n_prev = 0 if st is None else st["n"]
+
+    # Causal pre-game starter score & carry-share RB1 detection (needed for role+draft cold-start priors)
+    h_csh_pre = [] if st is None else st["h_csh"]
+    h_tm_pre = [] if st is None else st["h_tm"]
+    same_tm_idx_pre = [i for i, t_prev in enumerate(h_tm_pre) if t_prev == tm]
+    csh_def_pre = 0.35 if pos == "RB" else 0.08
+    if same_tm_idx_pre:
+        csh_l2_pre = float(np.mean([h_csh_pre[i] for i in same_tm_idx_pre[-2:]]))
+    elif h_csh_pre:
+        csh_l2_pre = float(np.mean(h_csh_pre[-2:]))
+    else:
+        csh_l2_pre = csh_def_pre
+    dc_map = rb_dc_map or {}
+    raw_rk = float(dc_map.get(pid, 4))
+    active_ahead = sum(1 for opid, ork in dc_map.items() if ork < raw_rk and opid not in out_pids)
+    eff_rk = float(active_ahead + 1) if pid in dc_map else (1.0 if (csh_l2_pre >= 0.48 and pos == "RB") else 3.0)
+    is_eff_rb1 = 1.0 if (pos == "RB" and eff_rk <= 1.0) else 0.0
+    is_eff_rb1_v2 = 1.0 if (pos == "RB" and (eff_rk <= 1.0 or csh_l2_pre >= 0.52)) else 0.0
+    is_pos_starter = float((pos_starter_map or {}).get(pid, is_eff_rb1 if pos == "RB" else 0.0))
+
+    # Role + Draft-Capital Cold-Start Priors (grounded on pre-TUNE 2018-2020 empirical averages)
+    d_rel = float(np.clip(dped - 0.20, -0.05, 0.40))
+    w_draft_rb = 1.0 / (1.0 + float(n_prev) / 6.0)
+    if pos == "RB":
+        pr_ry = float(np.clip(28.0 + 24.0 * is_eff_rb1_v2 + 90.0 * d_rel * w_draft_rb, 22.0, 70.0))
+        pr_car = float(np.clip(4.5 + 6.5 * is_eff_rb1_v2 + 16.0 * d_rel * w_draft_rb, 3.5, 14.0))
+        pr_rcy = pp["receiving_yards"]
+        pr_rec = pp["receptions"]
+    elif pos == "WR":
+        pr_ry = pp["rushing_yards"]
+        pr_car = 1.0
+        pr_rcy = float(np.clip(33.0 + 55.0 * d_rel + 8.0 * is_pos_starter, 24.0, 56.0))
+        pr_rec = float(np.clip(2.6 + 3.5 * d_rel + 0.6 * is_pos_starter, 2.0, 4.5))
+    elif pos == "TE":
+        pr_ry = pp["rushing_yards"]
+        pr_car = 1.0
+        pr_rcy = float(np.clip(24.0 + 40.0 * d_rel + 6.0 * is_pos_starter, 18.0, 42.0))
+        pr_rec = float(np.clip(2.2 + 2.8 * d_rel + 0.5 * is_pos_starter, 1.7, 3.6))
+    else:
+        pr_ry = pp["rushing_yards"]
+        pr_car = 1.0
+        pr_rcy = pp["receiving_yards"]
+        pr_rec = pp["receptions"]
+
     if st is None:
-        n_prev = 0
         snap_f = snap_s = 0.40
         tsh_f = tsh_s = 0.10
         wopr_v = 0.15; ay_sh = 0.12
-        car_f = car_s = 6.0 if pos == "RB" else 1.0
+        car_f = car_s = car_cl_f = pr_car
         att_f = att_s = 30.0 if pos == "QB" else 0.0
         py_f = py_s = pp["passing_yards"]
         ptd_f = ptd_s = pp["passing_tds"]
-        ry_f = ry_s = pp["rushing_yards"]
-        rcy_f = rcy_s = pp["receiving_yards"]
-        rec_f = rec_s = pp["receptions"]
+        ry_f = ry_s = ry_cl_f = pr_ry
+        rcy_f = rcy_s = pr_rcy
+        rec_f = rec_s = pr_rec
         td_f = td_s = pp["anytime_td"]
         rz_sh = 0.14 if pos == "RB" else (0.11 if pos in ("WR", "TE") else 0.04)
         i10_sh = 0.15 if pos == "RB" else (0.10 if pos in ("WR", "TE") else 0.04)
@@ -767,19 +1074,19 @@ def _extract_player_feature_dict(
         pepa_v = 0.0; cpoe_v = 0.0; scram_v = 1.5 if pos == "QB" else 0.0; dcar_v = 6.0 if pos == "RB" else 0.5
         n_sep = 2.9; n_yac = 0.0; n_ryoe = 0.0; n_ttt = 2.75
     else:
-        n_prev = st["n"]
         snap_f = st["snap_f"].get(0.40, pk_f); snap_s = st["snap_s"].get(0.40, pk_s)
         tsh_f = st["tsh_f"].get(0.10, pk_f); tsh_s = st["tsh_s"].get(0.10, pk_s)
         wopr_v = st["wopr"].get(0.15, pk_f); ay_sh = st["ay_sh"].get(0.12, pk_f)
-        car_p = 6.0 if pos == "RB" else 1.0
-        car_f = st["car_f"].get(car_p, pk_f); car_s = st["car_s"].get(car_p, pk_s)
+        car_f = st["car_f"].get(pr_car, pk_f); car_s = st["car_s"].get(pr_car, pk_s)
+        car_cl_f = st["car_f"].get(pr_car, 0.75)
         att_p = 30.0 if pos == "QB" else 0.0
         att_f = st["att_f"].get(att_p, min(2.0, pk_f)); att_s = st["att_s"].get(att_p, min(4.0, pk_s))
         py_f = st["py_f"].get(pp["passing_yards"], min(2.0, pk_f)); py_s = st["py_s"].get(pp["passing_yards"], min(4.0, pk_s))
         ptd_f = st["ptd_f"].get(pp["passing_tds"], min(2.0, pk_f)); ptd_s = st["ptd_s"].get(pp["passing_tds"], min(4.0, pk_s))
-        ry_f = st["ry_f"].get(pp["rushing_yards"], pk_f); ry_s = st["ry_s"].get(pp["rushing_yards"], pk_s)
-        rcy_f = st["rcy_f"].get(pp["receiving_yards"], pk_f); rcy_s = st["rcy_s"].get(pp["receiving_yards"], pk_s)
-        rec_f = st["rec_f"].get(pp["receptions"], pk_f); rec_s = st["rec_s"].get(pp["receptions"], pk_s)
+        ry_f = st["ry_f"].get(pr_ry, pk_f); ry_s = st["ry_s"].get(pr_ry, pk_s)
+        ry_cl_f = st["ry_f"].get(pr_ry, 0.75)
+        rcy_f = st["rcy_f"].get(pr_rcy, pk_f); rcy_s = st["rcy_s"].get(pr_rcy, pk_s)
+        rec_f = st["rec_f"].get(pr_rec, pk_f); rec_s = st["rec_s"].get(pr_rec, pk_s)
         td_f = st["td_f"].get(pp["anytime_td"], pk_f); td_s = st["td_s"].get(pp["anytime_td"], pk_s)
         rz_sh = st["rz_sh"].get(0.12, 4.0)
         i10_sh = st["i10_sh"].get(0.11, 4.0)
@@ -803,7 +1110,6 @@ def _extract_player_feature_dict(
         n_ryoe = st["n_ryoe"].get(0.0, 4.0)
         n_ttt = st["n_ttt"].get(2.75, 4.0)
 
-    out_pids = out_by_swt.get((season, week, tm), set())
     miss_ts = 0.0
     miss_cr = 0.0
     miss_rb_csh = 0.0
@@ -819,6 +1125,7 @@ def _extract_player_feature_dict(
     miss_rb_csh = min(0.75, miss_rb_csh)
 
     s_q, s_lim, s_dnp = self_inj.get((season, week, pid), (0.0, 0.0, 0.0))
+    s_q_dnp = 1.0 if (s_q > 0.5 and s_dnp > 0.5) else 0.0
 
     cnt = tm_qb_cnt[(season, tm)]
     prim_qb = cnt.most_common(1)[0][0] if cnt else ""
@@ -836,7 +1143,6 @@ def _extract_player_feature_dict(
     bd = bio_birth.get(pid)
     age_v = float((gameday_dt - bd).days / 365.25) if bd is not None else 25.5
     yexp = float(max(0, season - bio_rookie[pid])) if pid in bio_rookie else 3.0
-    dped = bio_draft.get(pid, 0.18)
 
     # Strictly causal ultra-fast RB & WR/TE DARKO role histories
     if st is None:
@@ -845,6 +1151,10 @@ def _extract_player_feature_dict(
         h_sn: list[float] = []
         h_csh: list[float] = []
         h_tm: list[str] = []
+        hc_car: list[float] = []
+        hc_ry: list[float] = []
+        hc_csh: list[float] = []
+        hc_tm: list[str] = []
         h_qpy: list[float] = []
         h_qatt: list[float] = []
         h_tgt: list[float] = []
@@ -858,6 +1168,10 @@ def _extract_player_feature_dict(
         h_sn = st["h_sn"]
         h_csh = st["h_csh"]
         h_tm = st["h_tm"]
+        hc_car = st.get("hc_car", h_car)
+        hc_ry = st.get("hc_ry", h_ry)
+        hc_csh = st.get("hc_csh", h_csh)
+        hc_tm = st.get("hc_tm", h_tm)
         h_qpy = st["h_qpy"]
         h_qatt = st["h_qatt"]
         h_tgt = st["h_tgt"]
@@ -909,17 +1223,29 @@ def _extract_player_feature_dict(
     cshare_inj_boost = realloc_csh - float(np.clip(csh_l2, 0.0, 0.90))
     tm_rb_car = _mean_last((tm_rb_car_hist or {}).get(tm, []), 6, 22.0)
 
-    dc_map = rb_dc_map or {}
-    raw_rk = float(dc_map.get(pid, 4))
-    active_ahead = sum(1 for opid, ork in dc_map.items() if ork < raw_rk and opid not in out_pids)
-    eff_rk = float(active_ahead + 1) if pid in dc_map else (1.0 if (csh_l2 >= 0.48 and pos == "RB") else 3.0)
-    is_eff_rb1 = 1.0 if (pos == "RB" and eff_rk <= 1.0) else 0.0
     rb1_inj_promo = 1.0 if (pos == "RB" and raw_rk >= 2.0 and eff_rk <= 1.0) else 0.0
 
     exp_car_share = csh_l2 * tm_rb_car
     promo_car_boost = rb1_inj_promo * max(0.0, 0.58 * tm_rb_car - car_l2)
     exp_car_total = exp_car_share + promo_car_boost
     exp_ry_volume = exp_car_total * ypc_v
+    script_rush_mult = float(np.clip(1.0 + 0.015 * script_team_spread, 0.78, 1.22))
+    exp_ry_script = exp_ry_volume * script_rush_mult
+    # Multiplicative script / trench / defense x carry-share physics + Q1-injury-exit clean RB history
+    csh_cl_clip = float(np.clip(realloc_csh, 0.0, 0.95))
+    spr_clip = float(np.clip(script_team_spread, -16.0, 16.0))
+    tm_rb_clip = float(np.clip(tm_rb_car, 10.0, 36.0))
+    ypc_clip = float(np.clip(ypc_v, 2.8, 6.2))
+    script_spread_x_cshare = spr_clip * csh_cl_clip
+    exp_carries_script = csh_cl_clip * float(np.clip(tm_rb_clip + 0.35 * spr_clip, 10.0, 38.0))
+    ol_f7_x_cshare = (ol_xr_rush - f7_xr_rush) * csh_cl_clip
+    opp_rdef_x_cshare = opp_ridge_rush_def * csh_cl_clip
+    clean_tm_idx = [i for i, t_prev in enumerate(hc_tm) if t_prev == tm]
+    car_clean_l2 = _mean_last_tm(hc_car, clean_tm_idx, 2, car_f)
+    car_clean_l3 = _mean_last_tm(hc_car, clean_tm_idx, 3, car_f)
+    ry_clean_l3 = _mean_last_tm(hc_ry, clean_tm_idx, 3, ry_f)
+    csh_clean_l2 = _mean_last_tm(hc_csh, clean_tm_idx, 2, csh_def)
+    exp_ry_clean_script = csh_clean_l2 * float(np.clip(tm_rb_clip + 0.35 * spr_clip, 10.0, 38.0)) * ypc_clip
     role_surge = car_l2 - car_s
     role_surge_abs = abs(role_surge) + 8.0 * rb1_inj_promo + 5.0 * is_new_tm
 
@@ -1005,6 +1331,8 @@ def _extract_player_feature_dict(
         "self_questionable": s_q,
         "self_limited": s_lim,
         "self_dnp": s_dnp,
+        "self_q_dnp": s_q_dnp,
+        "is_pos_starter": is_pos_starter,
         "team_qb_epa": tqb_epa,
         "team_qb_is_backup": tqb_bk,
         "is_starting_qb": 1.0 if (pos == "QB" and tqb and pid == tqb) else 0.0,
@@ -1059,9 +1387,22 @@ def _extract_player_feature_dict(
         "is_new_team": is_new_tm,
         "eff_rb_rank": eff_rk,
         "is_eff_rb1": is_eff_rb1,
+        "is_eff_rb1_v2": is_eff_rb1_v2,
         "rb1_inj_promo": rb1_inj_promo,
         "exp_carries_total": exp_car_total,
         "exp_ry_volume": exp_ry_volume,
+        "exp_ry_script": exp_ry_script,
+        "script_spread_x_cshare": script_spread_x_cshare,
+        "exp_carries_script": exp_carries_script,
+        "ol_f7_x_cshare": ol_f7_x_cshare,
+        "opp_rdef_x_cshare": opp_rdef_x_cshare,
+        "car_clean_l2": car_clean_l2,
+        "car_clean_l3": car_clean_l3,
+        "ry_clean_l3": ry_clean_l3,
+        "csh_clean_l2": csh_clean_l2,
+        "exp_ry_clean_script": exp_ry_clean_script,
+        "ry_clean_fast": ry_cl_f,
+        "car_clean_fast": car_cl_f,
         "tm_ol_xrapm_rush": ol_xr_rush,
         "opp_f7_xrapm_rush": f7_xr_rush,
         "ol_vs_f7_xrapm_rush": ol_xr_rush - f7_xr_rush,
@@ -1291,18 +1632,21 @@ def _build_causal_state_and_features(
             is_lim = "limited" in p_s
             if r_s in ("out", "doubtful") or (r_s == "questionable" and is_dnp):
                 out_by_swt[(si, wi, str(t_v))].add(sg)
-            if r_s == "questionable" or is_lim or is_dnp:
-                self_inj[(si, wi, sg)] = (1.0 if r_s == "questionable" else 0.0, 1.0 if is_lim else 0.0, 1.0 if is_dnp else 0.0)
+            if r_s in ("questionable", "doubtful") or is_lim or is_dnp:
+                self_inj[(si, wi, sg)] = (1.0 if r_s in ("questionable", "doubtful") else 0.0, 1.0 if is_lim else 0.0, 1.0 if is_dnp else 0.0)
 
     df = df.sort_values(["gameday_dt", "game_id", "player_id"]).reset_index(drop=True)
     df["gameday_ord"] = (df["gameday_dt"] - pd.Timestamp("2000-01-01")).dt.days.to_numpy(dtype=np.float64)
 
-    # Unified causal RB depth chart lookup (2018-2024 + 2025-2026)
+    # Unified causal RB & multi-position starter depth chart lookups (2018-2024 + 2025-2026)
     rb_dc = build_unified_rb_depth_lookup(depth_charts, games)
+    pos_dc = build_unified_starter_depth_lookup(depth_charts, games)
 
     # Strictly causal OL run-blocking & Front-7 run-defense xRAPM trackers from snap_counts + xrapm_asof
     xr_rush_off: dict[tuple[int, str], float] = {}
     xr_rush_def: dict[tuple[int, str], float] = {}
+    xr_rush_off_by_pid: dict[str, list[tuple[int, float]]] = defaultdict(list)
+    xr_rush_def_by_pid: dict[str, list[tuple[int, float]]] = defaultdict(list)
     xr_rush_off_latest: dict[str, float] = {}
     xr_rush_def_latest: dict[str, float] = {}
     if xrapm_asof is not None and not xrapm_asof.empty:
@@ -1310,14 +1654,36 @@ def _build_causal_state_and_features(
         for rx in xrapm_asof.itertuples(index=False):
             pid_x = str(rx.player_id)
             val_x = float(rx.xrapm_rush) if pd.notna(getattr(rx, "xrapm_rush", np.nan)) else float(rx.xrapm_epv)
+            ts_i = int(rx.target_season) if has_ts else 0
             if rx.side == "off":
                 if has_ts:
-                    xr_rush_off[(int(rx.target_season), pid_x)] = val_x
+                    xr_rush_off[(ts_i, pid_x)] = val_x
+                xr_rush_off_by_pid[pid_x].append((ts_i, val_x))
                 xr_rush_off_latest[pid_x] = val_x
             else:
                 if has_ts:
-                    xr_rush_def[(int(rx.target_season), pid_x)] = val_x
+                    xr_rush_def[(ts_i, pid_x)] = val_x
+                xr_rush_def_by_pid[pid_x].append((ts_i, val_x))
                 xr_rush_def_latest[pid_x] = val_x
+        for lst_x in xr_rush_off_by_pid.values():
+            lst_x.sort(key=lambda t: t[0])
+        for lst_x in xr_rush_def_by_pid.values():
+            lst_x.sort(key=lambda t: t[0])
+
+    def _causal_xr_rush(direct: dict[tuple[int, str], float], by_pid: dict[str, list[tuple[int, float]]], sea_i: int, pid_x: str) -> float:
+        v = direct.get((sea_i, pid_x))
+        if v is not None:
+            return v
+        lst = by_pid.get(pid_x)
+        if not lst:
+            return 0.0
+        best = 0.0
+        for ts_k, val_k in lst:
+            if ts_k <= sea_i:
+                best = val_k
+            else:
+                break
+        return best
 
     sc_line_by_day: dict[float, pd.DataFrame] = {}
     if snap_counts is not None and not snap_counts.empty and "gsis_id" in snap_counts.columns and (xr_rush_off or xr_rush_off_latest):
@@ -1343,6 +1709,7 @@ def _build_causal_state_and_features(
         return {
             "n": 0, "last_ord": -1e9, "last_team": "", "last_pos": "", "last_name": "",
             "h_car": [], "h_ry": [], "h_sn": [], "h_csh": [], "h_tm": [],
+            "hc_car": [], "hc_ry": [], "hc_csh": [], "hc_tm": [],
             "h_qpy": [], "h_qatt": [],
             "h_tgt": [], "h_rcy": [], "h_rec": [],
             "tgt_f": _ScalarEWMA(fast_hl), "tgt_s": _ScalarEWMA(slow_hl),
@@ -1393,7 +1760,7 @@ def _build_causal_state_and_features(
             if k not in ol_day_cache:
                 outs = out_by_swt.get(k, set())
                 vals = [
-                    xr_rush_off.get((sea_i, p_o), xr_rush_off_latest.get(p_o, 0.0)) * lpct
+                    _causal_xr_rush(xr_rush_off, xr_rush_off_by_pid, sea_i, p_o) * lpct
                     for p_o, (lord, lpct) in tm_last_ol[tm_c].items()
                     if (day_ord_f - lord) <= 35.0 and p_o not in outs and lpct >= 0.35
                 ]
@@ -1405,7 +1772,7 @@ def _build_causal_state_and_features(
             if k not in f7_day_cache:
                 outs = out_by_swt.get(k, set())
                 vals = [
-                    xr_rush_def.get((sea_i, p_d), xr_rush_def_latest.get(p_d, 0.0)) * lpct
+                    _causal_xr_rush(xr_rush_def, xr_rush_def_by_pid, sea_i, p_d) * lpct
                     for p_d, (lord, lpct) in tm_last_f7[opp_c].items()
                     if (day_ord_f - lord) <= 35.0 and p_d not in outs and lpct >= 0.25
                 ]
@@ -1438,6 +1805,7 @@ def _build_causal_state_and_features(
                 pk_f=pk_f, pk_s=pk_s,
                 tm_rb_car_hist=tm_rb_car_hist,
                 rb_dc_map=rb_dc.get((gid_s, tm_c)),
+                pos_starter_map=pos_dc.get((gid_s, tm_c, str(r.position))),
                 ol_xr_rush=_get_ol_xr(sea_i, wk_i, tm_c),
                 f7_xr_rush=_get_f7_xr(sea_i, wk_i, opp_c),
             )
@@ -1447,8 +1815,10 @@ def _build_causal_state_and_features(
             rec["receiving_yards"] = float(r.receiving_yards)
             rec["receptions"] = float(r.receptions)
             rec["anytime_td"] = float(r.anytime_td)
-            # Clean full-game training indicator for QB passing_yards (NEVER used as feature or eval filter!)
+            # Clean full-game training indicator for QB passing_yards & actual carries target for RB decomposition
+            # (NEVER used as features or eval filters!)
             rec["_act_full_qb_game"] = 1.0 if (float(r.offense_pct) >= 0.70 or float(r.attempts) >= 18.0) else 0.0
+            rec["_act_carries"] = float(r.carries)
             out_rows.append(rec)
 
         opp_p_g: dict[tuple[str, str], float] = defaultdict(float)
@@ -1483,38 +1853,56 @@ def _build_causal_state_and_features(
             st["last_name"] = str(getattr(r, "player_display_name", getattr(r, "player_name", pid)))
             tot_rb_c = tm_rb_car_g.get((str(r.game_id), tm_c), 0.0)
             csh_v = float(np.clip(float(r.carries) / max(1.0, tot_rb_c), 0.0, 1.0)) if (str(r.position) == "RB" and tot_rb_c >= 4.0) else 0.0
-            st["h_car"].append(float(r.carries))
-            st["h_ry"].append(float(r.rushing_yards))
-            st["h_sn"].append(float(r.offense_pct))
-            st["h_csh"].append(csh_v)
-            st["h_tm"].append(tm_c)
-            st["h_tgt"].append(float(r.targets))
-            st["h_rcy"].append(float(r.receiving_yards))
-            st["h_rec"].append(float(r.receptions))
-            if len(st["h_car"]) > 12:
-                del st["h_car"][:-12]; del st["h_ry"][:-12]; del st["h_sn"][:-12]; del st["h_csh"][:-12]; del st["h_tm"][:-12]
-                del st["h_tgt"][:-12]; del st["h_rcy"][:-12]; del st["h_rec"][:-12]
-            st["tgt_f"].update(float(r.targets)); st["tgt_s"].update(float(r.targets))
+            # Skip Week 18 clinched-starter rest cameos (<35% snaps despite >=55% slow snap share)
+            # so 1-drive regular-season finales never corrupt playoff fast-role & EWMA histories
+            is_wk18_rest_cameo = (int(r.week) == 18 and st["snap_s"].get(0.40, pk_s) >= 0.55 and float(r.offense_pct) < 0.35)
+            prev_sn_4 = float(np.mean(st["h_sn"][-4:])) if st["h_sn"] else 0.0
+            is_rb_inj_exit = (
+                str(r.position) == "RB"
+                and prev_sn_4 >= 0.45
+                and float(r.offense_pct) < 0.22
+                and float(r.carries) <= 5.0
+            )
+            if not is_wk18_rest_cameo:
+                st["h_car"].append(float(r.carries))
+                st["h_ry"].append(float(r.rushing_yards))
+                st["h_sn"].append(float(r.offense_pct))
+                st["h_csh"].append(csh_v)
+                st["h_tm"].append(tm_c)
+                if not is_rb_inj_exit:
+                    st["hc_car"].append(float(r.carries))
+                    st["hc_ry"].append(float(r.rushing_yards))
+                    st["hc_csh"].append(csh_v)
+                    st["hc_tm"].append(tm_c)
+                    if len(st["hc_car"]) > 12:
+                        del st["hc_car"][:-12]; del st["hc_ry"][:-12]; del st["hc_csh"][:-12]; del st["hc_tm"][:-12]
+                st["h_tgt"].append(float(r.targets))
+                st["h_rcy"].append(float(r.receiving_yards))
+                st["h_rec"].append(float(r.receptions))
+                if len(st["h_car"]) > 12:
+                    del st["h_car"][:-12]; del st["h_ry"][:-12]; del st["h_sn"][:-12]; del st["h_csh"][:-12]; del st["h_tm"][:-12]
+                    del st["h_tgt"][:-12]; del st["h_rcy"][:-12]; del st["h_rec"][:-12]
+                st["tgt_f"].update(float(r.targets)); st["tgt_s"].update(float(r.targets))
+                st["snap_f"].update(float(r.offense_pct)); st["snap_s"].update(float(r.offense_pct))
+                st["tsh_f"].update(float(r.target_share)); st["tsh_s"].update(float(r.target_share))
+                st["wopr"].update(float(r.wopr)); st["ay_sh"].update(float(r.air_yards_share))
+                st["car_f"].update(float(r.carries)); st["car_s"].update(float(r.carries))
+                st["ry_f"].update(float(r.rushing_yards)); st["ry_s"].update(float(r.rushing_yards))
+                st["rcy_f"].update(float(r.receiving_yards)); st["rcy_s"].update(float(r.receiving_yards))
+                st["rec_f"].update(float(r.receptions)); st["rec_s"].update(float(r.receptions))
+                st["td_f"].update(float(r.anytime_td)); st["td_s"].update(float(r.anytime_td))
             # Injury-exit-safe QB starter history (only update when QB played >=65% snaps or >=18 att)
             if str(r.position) == "QB" and (float(r.offense_pct) >= 0.65 or float(r.attempts) >= 18.0):
                 st["h_qpy"].append(float(r.passing_yards))
                 st["h_qatt"].append(float(r.attempts))
                 if len(st["h_qpy"]) > 32:
                     del st["h_qpy"][:-32]; del st["h_qatt"][:-32]
-            st["snap_f"].update(float(r.offense_pct)); st["snap_s"].update(float(r.offense_pct))
-            st["tsh_f"].update(float(r.target_share)); st["tsh_s"].update(float(r.target_share))
-            st["wopr"].update(float(r.wopr)); st["ay_sh"].update(float(r.air_yards_share))
-            st["car_f"].update(float(r.carries)); st["car_s"].update(float(r.carries))
             # Skip non-starter backup cameos (<10 att) so 1-pass garbage-time appearances never drag down QB EWMAs
             is_qb_start_or_vol = (str(r.position) != "QB") or (str(r.player_id) == str(r.team_qb_id)) or (float(r.attempts) >= 10.0)
-            if is_qb_start_or_vol:
+            if is_qb_start_or_vol and not is_wk18_rest_cameo:
                 st["att_f"].update(float(r.attempts)); st["att_s"].update(float(r.attempts))
                 st["py_f"].update(float(r.passing_yards)); st["py_s"].update(float(r.passing_yards))
                 st["ptd_f"].update(float(r.passing_tds)); st["ptd_s"].update(float(r.passing_tds))
-            st["ry_f"].update(float(r.rushing_yards)); st["ry_s"].update(float(r.rushing_yards))
-            st["rcy_f"].update(float(r.receiving_yards)); st["rcy_s"].update(float(r.receiving_yards))
-            st["rec_f"].update(float(r.receptions)); st["rec_s"].update(float(r.receptions))
-            st["td_f"].update(float(r.anytime_td)); st["td_s"].update(float(r.anytime_td))
 
             if pd.notna(r.rz_touch_share): st["rz_sh"].update(float(r.rz_touch_share))
             if pd.notna(r.i10_touch_share): st["i10_sh"].update(float(r.i10_touch_share))
@@ -1593,7 +1981,7 @@ def _build_causal_state_and_features(
         "tm_qb_cnt": tm_qb_cnt, "out_by_swt": out_by_swt, "self_inj": self_inj,
         "bio_birth": bio_birth, "bio_rookie": bio_rookie, "bio_draft": bio_draft,
         "pk_f": pk_f, "pk_s": pk_s,
-        "tm_rb_car_hist": tm_rb_car_hist, "rb_dc": rb_dc,
+        "tm_rb_car_hist": tm_rb_car_hist, "rb_dc": rb_dc, "pos_dc": pos_dc,
         "tm_last_ol": tm_last_ol, "tm_last_f7": tm_last_f7,
         "xr_rush_off": xr_rush_off, "xr_rush_def": xr_rush_def,
         "xr_rush_off_latest": xr_rush_off_latest, "xr_rush_def_latest": xr_rush_def_latest,
@@ -1650,6 +2038,7 @@ def build_upcoming_player_features(
     ug["a_canon"] = ug["away_team"].astype(str).replace(team_map)
 
     rb_dc_up = build_unified_rb_depth_lookup(depth_charts, upcoming_games) if depth_charts is not None else state.get("rb_dc", {})
+    pos_dc_up = build_unified_starter_depth_lookup(depth_charts, upcoming_games) if depth_charts is not None else state.get("pos_dc", {})
     tm_last_ol = state.get("tm_last_ol", {})
     tm_last_f7 = state.get("tm_last_f7", {})
     xr_off = state.get("xr_rush_off", {})
@@ -1745,7 +2134,9 @@ def build_upcoming_player_features(
                     bio_birth=state["bio_birth"], bio_rookie=state["bio_rookie"], bio_draft=state["bio_draft"],
                     pk_f=state["pk_f"], pk_s=state["pk_s"],
                     tm_rb_car_hist=state.get("tm_rb_car_hist"),
-                    rb_dc_map=dc_tm, ol_xr_rush=ol_xr, f7_xr_rush=f7_xr,
+                    rb_dc_map=dc_tm,
+                    pos_starter_map=pos_dc_up.get((gid, tm_c, st["last_pos"])),
+                    ol_xr_rush=ol_xr, f7_xr_rush=f7_xr,
                 )
                 rows.append(rec)
 
@@ -1816,15 +2207,74 @@ def fit_nfl_player_prop_models(
             else:
                 w_lin, w_lgb, w_cb = cfg.w_lin, cfg.w_lgb, cfg.w_cb
 
-        # Chronological OOF on last 2 seasons inside train window for sigma / NegBin r / temp calibration
+        # Optional 50% E[Carries] x E[YPC] physical decomposition for rushing_yards (RBs)
+        fcols_prop = _prop_feature_cols(prop)
+        use_rush_decomp = (
+            prop == "rushing_yards"
+            and cfg.model_family == "ensemble3"
+            and len(sub) >= 300
+            and "_act_carries" in sub.columns
+            and all(c in fcols_prop for c in RUSH_YPC_COLS)
+        )
+        ypc_idx = tuple(fcols_prop.index(c) for c in RUSH_YPC_COLS) if use_rush_decomp else ()
+
+        def _fit_rush_decomp_parts(
+            d_tr: pd.DataFrame,
+            X_tr: np.ndarray,
+            *,
+            fast: bool = False,
+        ) -> tuple[np.ndarray, float, np.ndarray, np.ndarray, Any, Any, np.ndarray, float, np.ndarray, np.ndarray]:
+            ctr = d_tr["_act_carries"].to_numpy(dtype=np.float64)
+            ytr_r = d_tr["rushing_yards"].to_numpy(dtype=np.float64)
+            wc, bc, fmuc, fsdc, _ = _fit_ridge_core(X_tr, ctr, alpha=alpha_use)
+            c_lgb = _fit_lgbm(X_tr, ctr, "continuous", fast=fast, use_rmse=True)
+            c_cb = _fit_catboost(X_tr, ctr, "continuous", fast=fast, depth=cb_depth, l2_reg=cb_l2)
+            ok = ctr >= 3.0
+            if int(np.sum(ok)) < 50:
+                ok = ctr >= 1.0
+            Xy_tr = X_tr[ok][:, list(ypc_idx)]
+            yy_tr = np.clip(ytr_r[ok] / np.maximum(1.0, ctr[ok]), 0.0, 12.0)
+            wt = np.sqrt(np.maximum(1.0, ctr[ok]))
+            fmu_y = np.nanmean(Xy_tr, axis=0)
+            fsd_y = np.maximum(1e-6, np.nanstd(Xy_tr, axis=0))
+            Xys = np.nan_to_num((Xy_tr - fmu_y) / fsd_y, nan=0.0)
+            ym_y = float(np.average(yy_tr, weights=np.maximum(1.0, ctr[ok])))
+            Xw = Xys * wt[:, None]
+            yw = (yy_tr - ym_y) * wt
+            wy = np.linalg.solve(Xw.T @ Xw + 3000.0 * np.eye(Xys.shape[1]), Xw.T @ yw)
+            return wc, bc, fmuc, fsdc, c_lgb, c_cb, wy, ym_y, fmu_y, fsd_y
+
+        def _pred_rush_decomp(parts: tuple[Any, ...], X_va: np.ndarray) -> np.ndarray:
+            wc, bc, fmuc, fsdc, c_lgb, c_cb, wy, ym_y, fmu_y, fsd_y = parts
+            pc_l = np.maximum(0.0, bc + np.nan_to_num((X_va - fmuc) / fsdc, nan=0.0) @ wc)
+            pc_lgb = np.maximum(0.0, c_lgb.predict(X_va))
+            pc_cb = np.maximum(0.0, c_cb.predict(X_va))
+            e_car = np.maximum(0.0, 0.50 * pc_l + 0.25 * pc_lgb + 0.25 * pc_cb)
+            Xy_va = X_va[:, list(ypc_idx)]
+            e_ypc = np.clip(ym_y + np.nan_to_num((Xy_va - fmu_y) / fsd_y, nan=0.0) @ wy, 2.8, 6.2)
+            return np.maximum(0.0, e_car * e_ypc)
+
+        decomp_w = 0.0
+        dc_coef = dc_mu = dc_sd = dc_lgb = dc_cb = dy_coef = dy_mu = dy_sd = None
+        dc_int = 0.0
+        dy_int = 4.2
+        if use_rush_decomp:
+            decomp_w = 0.50
+            dc_coef, dc_int, dc_mu, dc_sd, dc_lgb, dc_cb, dy_coef, dy_int, dy_mu, dy_sd = _fit_rush_decomp_parts(
+                sub, X, fast=False
+            )
+
+        # Chronological OOF on last 3 seasons inside train window for simplex weights / sigma / NegBin r / temp cal / p_zero
         if prop == "rushing_yards":
             sig_cols = RUSH_SIGMA_EXTRA_COLS
         elif prop == "passing_yards":
             sig_cols = PASS_SIGMA_EXTRA_COLS
         else:
             sig_cols = DEFAULT_SIGMA_EXTRA_COLS
-        oof_y_list, oof_p_list, oof_n_list, oof_ex_list = [], [], [], []
-        for s in seasons[1:][-2:]:
+        use_nnls_prop = bool(cfg.use_oof_nnls and cfg.model_family == "ensemble3" and len(sub) >= 300 and prop != "passing_tds")
+        n_oof_folds = 3 if use_nnls_prop else 2
+        oof_y_list, oof_lin_list, oof_lgb_list, oof_cb_list, oof_dec_list, oof_n_list, oof_ex_list = [], [], [], [], [], [], []
+        for s in seasons[1:][-n_oof_folds:]:
             s_tr = sub[sub["season"] < s]
             s_va = sub_eval[sub_eval["season"] == s]
             if len(s_tr) < 150 or len(s_va) < 30:
@@ -1836,35 +2286,48 @@ def fit_nfl_player_prop_models(
             if kind == "binary":
                 sw, sb, smu, ssd = _fit_logit_core(Xtr, ytr, l2=cfg.logit_l2)
                 p_lin = 1.0 / (1.0 + np.exp(-np.clip(sb + np.nan_to_num((Xva - smu) / ssd, nan=0.0) @ sw, -20.0, 20.0)))
-                acc = w_lin * p_lin; tw = w_lin
-                if w_lgb > 0.0:
-                    acc = acc + w_lgb * _fit_lgbm(Xtr, ytr, kind, fast=True, use_rmse=is_py).predict_proba(Xva)[:, 1]; tw += w_lgb
-                if w_cb > 0.0:
-                    acc = acc + w_cb * _fit_catboost(Xtr, ytr, kind, fast=True, depth=cb_depth, l2_reg=cb_l2).predict_proba(Xva)[:, 1]; tw += w_cb
-                p_va = acc / max(1e-9, tw)
+                p_lgb = _fit_lgbm(Xtr, ytr, kind, fast=True, use_rmse=is_py).predict_proba(Xva)[:, 1] if (lgb_mdl is not None) else p_lin
+                p_cb = _fit_catboost(Xtr, ytr, kind, fast=True, depth=cb_depth, l2_reg=cb_l2).predict_proba(Xva)[:, 1] if (cb_mdl is not None) else p_lin
+                p_dec = None
             else:
                 sw, sb, smu, ssd, _ = _fit_ridge_core(Xtr, ytr, alpha=alpha_use)
                 p_lin = np.maximum(0.0, sb + np.nan_to_num((Xva - smu) / ssd, nan=0.0) @ sw)
-                acc = w_lin * p_lin; tw = w_lin
-                if w_lgb > 0.0:
-                    acc = acc + w_lgb * np.maximum(0.0, _fit_lgbm(Xtr, ytr, kind, fast=True, use_rmse=is_py).predict(Xva)); tw += w_lgb
-                if w_cb > 0.0:
-                    acc = acc + w_cb * np.maximum(0.0, _fit_catboost(Xtr, ytr, kind, fast=True, depth=cb_depth, l2_reg=cb_l2).predict(Xva)); tw += w_cb
-                p_va = np.maximum(0.0, acc / max(1e-9, tw))
+                p_lgb = np.maximum(0.0, _fit_lgbm(Xtr, ytr, kind, fast=True, use_rmse=is_py).predict(Xva)) if (lgb_mdl is not None) else p_lin
+                p_cb = np.maximum(0.0, _fit_catboost(Xtr, ytr, kind, fast=True, depth=cb_depth, l2_reg=cb_l2).predict(Xva)) if (cb_mdl is not None) else p_lin
+                p_dec = _pred_rush_decomp(_fit_rush_decomp_parts(s_tr, Xtr, fast=True), Xva) if use_rush_decomp else None
             oof_y_list.append(yva)
-            oof_p_list.append(p_va)
+            oof_lin_list.append(p_lin)
+            oof_lgb_list.append(p_lgb)
+            oof_cb_list.append(p_cb)
+            if p_dec is not None:
+                oof_dec_list.append(p_dec)
             oof_n_list.append(s_va["n_prev_games"].to_numpy(float))
             oof_ex_list.append(s_va[list(sig_cols)].to_numpy(float))
 
         sigma_mdl = None
         nb_r = 10.0
         cal = TemperatureCalibrator()
-        p_zero_base = float(np.mean(y <= 0.0)) if dist == "gamma" else 0.0
+        p_zero_base = float(np.mean(y <= 0.0)) if dist in ("gamma", "weibull") else 0.0
+        pz_intercept: float | None = None
+        pz_slope: float | None = None
         if oof_y_list:
             oy = np.concatenate(oof_y_list)
-            op = np.concatenate(oof_p_list)
+            olin = np.concatenate(oof_lin_list)
+            olgb = np.concatenate(oof_lgb_list)
+            ocb = np.concatenate(oof_cb_list)
             on = np.concatenate(oof_n_list)
             oex = np.vstack(oof_ex_list)
+            if use_nnls_prop:
+                l2_w = 0.01 if prop in ("receptions", "anytime_td") else 0.005
+                w_lin, w_lgb, w_cb = _fit_oof_simplex_weights(
+                    np.column_stack([olin, olgb, ocb]), oy, kind=kind, l2_norm=l2_w
+                )
+            tw = max(1e-9, w_lin + w_lgb + w_cb)
+            op = (w_lin * olin + w_lgb * olgb + w_cb * ocb) / tw
+            if kind != "binary":
+                op = np.maximum(0.0, op)
+            if decomp_w > 0.0 and oof_dec_list:
+                op = (1.0 - decomp_w) * op + decomp_w * np.concatenate(oof_dec_list)
             if kind == "binary":
                 cal = TemperatureCalibrator.fit(oy, op, l2_slope=1.5)
             elif dist == "negbin":
@@ -1873,17 +2336,26 @@ def fit_nfl_player_prop_models(
                 sigma_mdl = HeteroscedasticSigmaModel.fit(
                     oy, op, on, oex, alpha=120.0, scale_floor=spec["floor_sd"]
                 )
-                if dist == "gamma":
-                    # Moment-matched empirical zero-mass intercept: E[p_zero_base * exp(-mu/20)] == P(y <= 0)
+                if dist in ("gamma", "weibull"):
+                    # Moment-matched fallback intercept + 2-param OOF logistic P(y <= 0 | mu) = expit(a + b * log1p(mu))
                     exp_decay = float(np.mean(np.exp(-np.maximum(0.0, op) / 20.0)))
                     p_zero_base = float(np.clip(float(np.mean(oy <= 0.0)) / max(0.05, exp_decay), 0.0, 0.45))
+                    if len(oy) >= 100 and 0 < int(np.sum(oy <= 0.0)) < len(oy):
+                        pz_intercept, pz_slope = _fit_oof_logistic_p_zero(oy, op, l2=1.0)
 
         heads[prop] = PropHead(
-            prop=prop, kind=kind, dist=dist, feature_cols=_prop_feature_cols(prop),
+            prop=prop, kind=kind, dist=dist, feature_cols=fcols_prop,
             coef=w, intercept=b, feat_mu=fmu, feat_sd=fsd, resid_sd=rsd,
             lgbm_model=lgb_mdl, catboost_model=cb_mdl, w_lin=w_lin, w_lgb=w_lgb, w_cb=w_cb,
             sigma_model=sigma_mdl, nb_r=nb_r, calibrator=cal, p_zero_base=p_zero_base,
             qb_rush_fallback=qb_rush_fb, sigma_extra_cols=sig_cols,
+            pz_intercept=pz_intercept, pz_slope=pz_slope,
+            decomp_w=decomp_w,
+            decomp_car_coef=dc_coef, decomp_car_intercept=dc_int,
+            decomp_car_mu=dc_mu, decomp_car_sd=dc_sd,
+            decomp_car_lgb=dc_lgb, decomp_car_cb=dc_cb,
+            decomp_ypc_idx=ypc_idx, decomp_ypc_coef=dy_coef,
+            decomp_ypc_intercept=dy_int, decomp_ypc_mu=dy_mu, decomp_ypc_sd=dy_sd,
         )
 
     return NFLPropModels(config=cfg, heads=heads, market_free=(cfg.script_source != "market"))
@@ -1945,8 +2417,11 @@ def evaluate_nfl_player_props_oos(
             crps_hom = float(np.mean(normal_crps(y, pred, np.full_like(pred, head.resid_sd))))
             if head.dist == "negbin":
                 crps_m = float(np.mean(negbin_crps(y, pred, head.nb_r)))
+            elif head.dist == "weibull":
+                pz_i = head.compute_p_zero(pred)
+                crps_m = float(np.mean(weibull_crps(y, pred, sig, p_zero=pz_i)))
             elif head.dist == "gamma":
-                pz_i = np.clip(head.p_zero_base * np.exp(-np.maximum(0.0, pred) / 20.0), 0.0, 0.45)
+                pz_i = head.compute_p_zero(pred)
                 crps_m = float(np.mean(gamma_crps(y, pred, sig, p_zero=pz_i)))
             elif head.dist == "normal_gamma":
                 crps_m = float(np.mean(normal_gamma_crps(y, pred, sig, w_norm=0.50, p_zero=0.0)))
@@ -2021,7 +2496,7 @@ def predict_upcoming_props(
                 rec["prob_yes"] = round(mu_i, 4)
                 rec["fair_odds_yes"] = round(1.0 / max(0.005, mu_i), 2)
             else:
-                pz_i = min(0.45, head.p_zero_base * math.exp(-max(0.0, mu_i) / 20.0)) if head.dist == "gamma" else 0.0
+                pz_i = float(head.compute_p_zero(mu_i)) if head.dist in ("gamma", "weibull") else 0.0
                 rec["p_zero"] = round(float(pz_i), 4)
                 rec["alt_lines"] = alt_line_ladder(
                     prop, mu_i, sd_i, nb_r=head.nb_r, p_zero=pz_i

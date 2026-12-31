@@ -9,19 +9,24 @@ Produces 5 clean, browser-friendly parquets (int32/float64 — zero BigInt int64
   - ``nfl_upcoming_matches.parquet``   (Match v6 + Open-Meteo forecast-parity predictions)
 
 Pass ``--upload-r2`` (requires ``CLOUDFLARE_API_TOKEN`` & ``CLOUDFLARE_ACCOUNT_ID``) to push
-directly to ``inthegame-data/nfl/`` via ``wrangler@4 r2 object put --remote``.
+directly to ``inthegame-data/nfl/`` via parallel Cloudflare R2 REST API ``PUT`` requests
+(pass ``--use-wrangler`` to fall back to serial ``wrangler@4 r2 object put --remote``).
 """
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import pathlib
 import subprocess
+import time
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import requests
+from requests.adapters import HTTPAdapter
 
 NFL_CACHE_DIR = pathlib.Path(r"C:\dev\local_odds_cache\nfl")
 OUT_DIR = NFL_CACHE_DIR / "itg_r2"
@@ -54,7 +59,6 @@ def _build_latest_team_map(cache_dir: pathlib.Path) -> tuple[dict[str, str], dic
         p = cache_dir / fname
         if not p.exists():
             continue
-        cols = [c for c in (id_col, "team", "season", "week") if c in pd.read_parquet(p, columns=None).columns[:0]] if False else None
         try:
             df = pd.read_parquet(p, columns=[id_col, "team", "season", "week"])
         except Exception:
@@ -299,11 +303,17 @@ def build_itg_r2_parquets(
         sc_c = sc_c.dropna(subset=["gsis_id", "team"])
 
         # Trailing 4 games per team for active snap-weighted 22-man roster composition
-        tm_recent_games: dict[str, set[str]] = {}
+        recent_pairs: set[tuple[str, str]] = set()
         for tm, grp in sc_c.groupby("team"):
             g_ord = grp[["game_id", "season", "week"]].drop_duplicates("game_id").sort_values(["season", "week"])
-            tm_recent_games[str(tm)] = set(g_ord["game_id"].tail(4).astype(str))
-        sc_rec = sc_c[sc_c.apply(lambda r: str(r["game_id"]) in tm_recent_games.get(str(r["team"]), set()), axis=1)].copy()
+            tm_s = str(tm)
+            for gid_s in g_ord["game_id"].tail(4).astype(str):
+                recent_pairs.add((tm_s, gid_s))
+        sc_mask = [
+            (str(tm_v), str(gid_v)) in recent_pairs
+            for tm_v, gid_v in zip(sc_c["team"], sc_c["game_id"])
+        ]
+        sc_rec = sc_c.loc[sc_mask].copy()
 
         # Index xRAPM by (side, player_id)
         xr_off_map = dict(zip(xr[xr["side"] == "off"]["player_id"].astype(str), xr[xr["side"] == "off"]["xrapm_pts_per_game"].astype(float)))
@@ -386,36 +396,120 @@ def build_itg_r2_parquets(
     return summary
 
 
-def upload_to_r2(out_dir: pathlib.Path, filenames: list[str]) -> dict[str, str]:
-    results: dict[str, str] = {}
-    if not os.environ.get("CLOUDFLARE_API_TOKEN") or not os.environ.get("CLOUDFLARE_ACCOUNT_ID"):
+def _upload_one_r2_rest(
+    session: requests.Session,
+    account_id: str,
+    token: str,
+    fpath: pathlib.Path,
+    fn: str,
+    *,
+    max_retries: int = 3,
+    timeout: int = 30,
+) -> tuple[str, str]:
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+        f"/r2/buckets/{R2_BUCKET}/objects/{R2_PREFIX}/{fn}"
+    )
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/octet-stream",
+        "Cache-Control": "public, max-age=300",
+    }
+    data = fpath.read_bytes()
+    last_err = ""
+    for attempt in range(max_retries):
+        try:
+            resp = session.put(url, headers=headers, data=data, timeout=timeout)
+            if resp.status_code == 200:
+                try:
+                    body = resp.json()
+                    if body.get("success") is True:
+                        return fn, "OK"
+                    last_err = f"HTTP 200 success=false: {resp.text[:160]}"
+                except ValueError:
+                    return fn, "OK"
+            elif resp.status_code in (429, 500, 502, 503, 504):
+                last_err = f"HTTP {resp.status_code}: {resp.text[:140]}"
+            else:
+                return fn, f"ERR (HTTP {resp.status_code}): {resp.text[:160]}"
+        except requests.RequestException as exc:
+            last_err = f"EXC: {str(exc)[:140]}"
+        if attempt + 1 < max_retries:
+            time.sleep(0.5 * (2 ** attempt))
+    return fn, f"ERR ({last_err})"
+
+
+def upload_to_r2(
+    out_dir: pathlib.Path,
+    filenames: list[str],
+    *,
+    max_workers: int = 8,
+    use_wrangler: bool = False,
+) -> dict[str, str]:
+    token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    if not token or not account_id:
         return {fn: "SKIPPED (missing CLOUDFLARE_API_TOKEN/CLOUDFLARE_ACCOUNT_ID)" for fn in filenames}
-    for fn in filenames:
-        fpath = out_dir / fn
-        cmd = [
-            "npx", "--yes", "wrangler@4", "r2", "object", "put",
-            f"{R2_BUCKET}/{R2_PREFIX}/{fn}",
-            "--file", str(fpath),
-            "--content-type", "application/octet-stream",
-            "--cache-control", "public, max-age=300",
-            "--remote",
-        ]
-        cp = subprocess.run(cmd, capture_output=True, text=True, shell=True, timeout=60)
-        results[fn] = "OK" if cp.returncode == 0 else f"ERR ({cp.returncode}): {(cp.stderr or cp.stdout).strip()[:160]}"
-    return results
+
+    if use_wrangler:
+        results: dict[str, str] = {}
+        for fn in filenames:
+            fpath = out_dir / fn
+            cmd = [
+                "npx", "--yes", "wrangler@4", "r2", "object", "put",
+                f"{R2_BUCKET}/{R2_PREFIX}/{fn}",
+                "--file", str(fpath),
+                "--content-type", "application/octet-stream",
+                "--cache-control", "public, max-age=300",
+                "--remote",
+            ]
+            cp = subprocess.run(cmd, capture_output=True, text=True, shell=True, timeout=60)
+            results[fn] = "OK" if cp.returncode == 0 else f"ERR ({cp.returncode}): {(cp.stderr or cp.stdout).strip()[:160]}"
+        return results
+
+    workers = max(1, min(max_workers, len(filenames)))
+    results = {}
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=workers + 2, pool_maxsize=workers + 2)
+    session.mount("https://", adapter)
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        fut_to_fn = {
+            pool.submit(_upload_one_r2_rest, session, account_id, token, out_dir / fn, fn): fn
+            for fn in filenames
+        }
+        try:
+            for fut in as_completed(fut_to_fn, timeout=60.0):
+                fn, status = fut.result(timeout=1.0)
+                results[fn] = status
+        except TimeoutError:
+            for fut, fn in fut_to_fn.items():
+                if fn not in results:
+                    results[fn] = "ERR (upload pool timeout)"
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+        session.close()
+    # Preserve input filename ordering in returned dict
+    return {fn: results[fn] for fn in filenames}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Export compact NFL leaderboards & matches for inthegame.blog R2.")
     ap.add_argument("--upload-r2", action="store_true", help="Upload parquets to R2 bucket inthegame-data/nfl/.")
+    ap.add_argument("--use-wrangler", action="store_true", help="Fall back to serial wrangler@4 CLI upload instead of parallel REST API.")
+    ap.add_argument("--workers", type=int, default=8, help="Parallel REST upload workers (default 8).")
     args = ap.parse_args()
+    t0 = time.perf_counter()
     summary = build_itg_r2_parquets()
-    print("=== EXPORTED COMPACT ITG R2 PARQUETS ===")
+    t_build = time.perf_counter() - t0
+    print(f"=== EXPORTED COMPACT ITG R2 PARQUETS ({t_build:.2f}s) ===")
     for fn, meta in summary.items():
         print(f"  {fn:34s} | rows={meta['rows']:5d} | size={meta['kb']:6.1f} KB")
     if args.upload_r2:
-        res = upload_to_r2(OUT_DIR, list(summary.keys()))
-        print("\n=== R2 UPLOAD RESULTS ===")
+        t_up0 = time.perf_counter()
+        res = upload_to_r2(OUT_DIR, list(summary.keys()), max_workers=args.workers, use_wrangler=args.use_wrangler)
+        t_up = time.perf_counter() - t_up0
+        print(f"\n=== R2 UPLOAD RESULTS ({t_up:.2f}s, mode={'wrangler' if args.use_wrangler else 'rest-parallel'}) ===")
         for fn, status in res.items():
             print(f"  {fn:34s} -> {status}")
 

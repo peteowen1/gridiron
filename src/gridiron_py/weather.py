@@ -169,32 +169,44 @@ def fetch_openmeteo_kickoff_forecast(
         return None
 
 
+# Empirically fitted on 2021-2024 outdoor NFL games (n=638) matching Open-Meteo
+# historical_forecast 10m wind/temp scale to nflverse stadium observations.
+EMPIRICAL_WIND_SLOPE: float = 0.489
+EMPIRICAL_WIND_INTERCEPT: float = 3.20
+EMPIRICAL_WIND_RESID_SD: float = 2.94
+EMPIRICAL_TEMP_SLOPE: float = 0.995
+EMPIRICAL_TEMP_INTERCEPT: float = 0.47
+EMPIRICAL_TEMP_RESID_SD: float = 3.83
+
+
 def simulate_forecast_parity_weather(
     temp_f: np.ndarray,
     wind_mph: np.ndarray,
     *,
     lead_days: float = 1.5,
     seed: int = 42,
+    add_noise: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Match ``sportweather::sw_simulate_forecast_parity()`` decay for pre-2021 archive games."""
-    rng = np.random.default_rng(seed)
-    k_wind = math.exp(-0.12 * lead_days)
-    k_temp = math.exp(-0.07 * lead_days)
+    """Align pre-2021 nflverse stadium weather to 2021+ Open-Meteo forecast scale.
+
+    Empirically calibrated on 2021-2024 outdoor NFL games (n=638) where Open-Meteo
+    kickoff forecasts exhibit compressed wind scale (slope=0.489, intercept=3.20 mph,
+    corr=0.649) and near-unity temperature mapping (slope=0.995, intercept=0.47 F,
+    corr=0.977). Defaults to deterministic mean-preserving alignment (``add_noise=False``)
+    to avoid attenuating pre-2021 wind regression slopes; set ``add_noise=True`` for
+    stochastic forecast-error simulation scaled by ``sqrt(lead_days / 1.5)``.
+    """
     w = np.asarray(wind_mph, dtype=np.float64)
     t = np.asarray(temp_f, dtype=np.float64)
-    mu_w = float(np.nanmean(w)) if np.any(np.isfinite(w)) else 8.0
-    mu_t = float(np.nanmean(t)) if np.any(np.isfinite(t)) else 58.0
-    # 2.2 km/h ~= 1.37 mph, 0.9 C ~= 1.62 F
-    w_fc = np.where(
-        np.isfinite(w),
-        np.maximum(0.0, k_wind * w + (1.0 - k_wind) * mu_w + rng.normal(0.0, 1.37 * math.sqrt(lead_days), len(w))),
-        np.nan,
-    )
-    t_fc = np.where(
-        np.isfinite(t),
-        k_temp * t + (1.0 - k_temp) * mu_t + rng.normal(0.0, 1.62 * math.sqrt(lead_days), len(t)),
-        np.nan,
-    )
+    w_base = EMPIRICAL_WIND_SLOPE * w + EMPIRICAL_WIND_INTERCEPT
+    t_base = EMPIRICAL_TEMP_SLOPE * t + EMPIRICAL_TEMP_INTERCEPT
+    if add_noise:
+        rng = np.random.default_rng(seed)
+        l_scale = math.sqrt(max(0.1, float(lead_days)) / 1.5)
+        w_base = w_base + rng.normal(0.0, EMPIRICAL_WIND_RESID_SD * l_scale, len(w))
+        t_base = t_base + rng.normal(0.0, EMPIRICAL_TEMP_RESID_SD * l_scale, len(t))
+    w_fc = np.where(np.isfinite(w), np.maximum(0.0, w_base), np.nan)
+    t_fc = np.where(np.isfinite(t), t_base, np.nan)
     return t_fc, w_fc
 
 
