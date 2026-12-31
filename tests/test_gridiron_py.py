@@ -808,3 +808,82 @@ def test_weibull_sgp_parity_and_feature_cache(tmp_path) -> None:
     for col in ("ridge_mgn_pure_slow", "qb_epa_diff", "ridge_total_slow", "qb_unc_sum"):
         assert np.allclose(m_plain[col].to_numpy(), m_cold[col].to_numpy(), atol=1e-12)
         assert np.allclose(m_plain[col].to_numpy(), m_warm[col].to_numpy(), atol=1e-12)
+
+
+def test_props_v28_pre_csh_norm_anti_leakage_and_live_parity() -> None:
+    """Verify pre_csh_norm has zero realized-boxscore leakage & upgrades cleanly on Out/T-90m inactives."""
+    import importlib.util
+
+    # 1) Verify export_upcoming.py imports math (guards live outdoor_precip log1p path)
+    spec = importlib.util.spec_from_file_location(
+        "export_upcoming",
+        r"C:\dev\gridironverse\scripts\export_upcoming.py",
+    )
+    assert spec is not None and spec.loader is not None
+    exp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exp_mod)
+    assert hasattr(exp_mod, "math")
+
+    # 2) Build 4-week synthetic RB room (RB1 + RB2)
+    games = pd.DataFrame([
+        {
+            "game_id": f"2025_0{w}_KC_BUF", "season": 2025, "week": w, "game_type": "REG",
+            "gameday": f"2025-09-{1 + 7 * (w - 1):02d}", "gametime": "13:00",
+            "home_team": "KC", "away_team": "BUF", "location": "Home",
+            "home_score": 24.0, "away_score": 20.0,
+            "roof": "outdoors", "wind": 5.0, "temp": 68.0,
+            "total_line": 44.5, "spread_line": 3.0, "home_moneyline": -150.0, "away_moneyline": 130.0,
+            "home_rest": 7, "away_rest": 7, "div_game": 0,
+            "home_qb_id": "QB1", "away_qb_id": "QB2",
+        }
+        for w in range(1, 5)
+    ])
+    pw_rows = []
+    for w in range(1, 5):
+        gid = f"2025_0{w}_KC_BUF"
+        pw_rows.extend([
+            {
+                "game_id": gid, "season": 2025, "week": w, "player_id": "RB1", "player_display_name": "RB One",
+                "position": "RB", "team": "KC", "opponent_team": "BUF", "rushing_yards": 75.0, "carries": 18.0,
+                "receiving_yards": 10.0, "receptions": 1.0, "targets": 2.0, "rushing_tds": 1.0, "receiving_tds": 0.0,
+                "passing_yards": 0.0, "passing_tds": 0.0, "attempts": 0.0, "sacks_suffered": 0.0,
+                "target_share": 0.06, "air_yards_share": 0.01, "wopr": 0.1,
+            },
+            {
+                "game_id": gid, "season": 2025, "week": w, "player_id": "RB2", "player_display_name": "RB Two",
+                "position": "RB", "team": "KC", "opponent_team": "BUF", "rushing_yards": 25.0, "carries": 6.0,
+                "receiving_yards": 15.0, "receptions": 2.0, "targets": 2.0, "rushing_tds": 0.0, "receiving_tds": 0.0,
+                "passing_yards": 0.0, "passing_tds": 0.0, "attempts": 0.0, "sacks_suffered": 0.0,
+                "target_share": 0.06, "air_yards_share": 0.01, "wopr": 0.1,
+            },
+        ])
+    pw_full = pd.DataFrame(pw_rows)
+    # Drop RB1 from Week 4 realized boxscore WITHOUT marking RB1 Out in injuries ->
+    # pre_csh_norm for RB2 MUST remain bit-identical (zero realized-boxscore leakage!).
+    pw_drop = pw_full[~((pw_full["week"] == 4) & (pw_full["player_id"] == "RB1"))].copy()
+    f_full, st_full = _build_causal_state_and_features(pw_full, games, return_state=True)
+    f_drop = build_causal_nfl_player_features(pw_drop, games)
+    v_full = float(f_full[(f_full["week"] == 4) & (f_full["player_id"] == "RB2")]["pre_csh_norm"].iloc[0])
+    v_drop = float(f_drop[(f_drop["week"] == 4) & (f_drop["player_id"] == "RB2")]["pre_csh_norm"].iloc[0])
+    assert abs(v_full - v_drop) < 1e-12
+
+    # Explicitly mark RB1 Out in Week 4 injuries -> pre_csh_norm for RB2 MUST jump sharply!
+    inj_out = pd.DataFrame([{"season": 2025, "week": 4, "team": "KC", "gsis_id": "RB1", "report_status": "Out", "practice_status": "Did Not Participate"}])
+    f_out = build_causal_nfl_player_features(pw_drop, games, injuries=inj_out)
+    v_out = float(f_out[(f_out["week"] == 4) & (f_out["player_id"] == "RB2")]["pre_csh_norm"].iloc[0])
+    assert v_out > v_full + 0.15
+
+    # Upcoming live serve parity: marking RB1 Out in out_by_swt boosts RB2's pre_csh_norm!
+    up_g = pd.DataFrame([{
+        "game_id": "2025_05_BUF_KC", "season": 2025, "week": 5, "gameday": "2025-09-29",
+        "home_team": "KC", "away_team": "BUF", "roof": "outdoors", "wind": 5.0, "temp": 68.0,
+        "home_rest": 7, "away_rest": 7, "home_qb_id": "QB1", "away_qb_id": "QB2",
+    }])
+    up_healthy = build_upcoming_player_features(up_g, st_full)
+    st_out = dict(st_full)
+    st_out["out_by_swt"] = dict(st_full["out_by_swt"])
+    st_out["out_by_swt"][(2025, 5, "KC")] = {"RB1"}
+    up_rb1_out = build_upcoming_player_features(up_g, st_out)
+    c_h = float(up_healthy[up_healthy["player_id"] == "RB2"]["pre_csh_norm"].iloc[0])
+    c_o = float(up_rb1_out[up_rb1_out["player_id"] == "RB2"]["pre_csh_norm"].iloc[0])
+    assert c_o > c_h + 0.15 and {"pred_tm_pa", "opp_pa_allow", "exp_py_sh"}.issubset(up_healthy.columns)
