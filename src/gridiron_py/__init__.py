@@ -12,6 +12,9 @@ from .distributions import (
     normal_gamma_over_prob,
     normal_over_prob,
     student_t_over_prob,
+    weibull_crps,
+    weibull_over_prob,
+    weibull_params,
 )
 from .epv import (
     EP_CLASSES,
@@ -267,4 +270,7 @@ __all__ = [
     "sync_nfl_coordinators",
     "sync_nflverse_data",
     "travel_context",
+    "weibull_crps",
+    "weibull_over_prob",
+    "weibull_params",
 ]

@@ -17,13 +17,21 @@ from typing import Sequence
 
 import numpy as np
 from scipy.optimize import minimize_scalar
-from scipy.special import expit, logit
+from scipy.special import expit, gamma as gamma_fn, logit
 from scipy.stats import gamma as gamma_dist, nbinom, norm, t as student_t
 
 # 7-point Gauss-Hermite nodes and weights for integrating standard Normal N(0, 1)
 _GH7_X, _GH7_W = np.polynomial.hermite.hermgauss(7)
 GH7_NODES = _GH7_X * math.sqrt(2.0)
 GH7_WEIGHTS = _GH7_W / math.sqrt(math.pi)
+
+# Precomputed monotone lookup CV(k) -> k for 0-parameter Zero-Aware Weibull (matches empirical RB skewness)
+_WK_GRID = np.geomspace(0.45, 25.0, 2000)
+_WCV_GRID = np.sqrt(
+    np.maximum(1e-9, gamma_fn(1.0 + 2.0 / _WK_GRID) / (gamma_fn(1.0 + 1.0 / _WK_GRID) ** 2) - 1.0)
+)
+_WCV_INC = _WCV_GRID[::-1]
+_WK_DEC = _WK_GRID[::-1]
 
 
 def negbin_over_prob(mu: float | np.ndarray, r_disp: float | np.ndarray, line: float) -> np.ndarray:
@@ -99,6 +107,69 @@ def gamma_crps(
     # Map overall quantile tau to conditional Gamma quantile: max(0, (tau - pz) / (1 - pz))
     u = np.clip((probs[None, :] - pz[:, None]) / np.maximum(0.05, 1.0 - pz[:, None]), 0.0, 1.0 - 1e-6)
     q_mat = np.where(u <= 1e-9, 0.0, gamma_dist.ppf(np.maximum(u, 1e-9), a=k[:, None], scale=theta[:, None]))
+    err = yv[:, None] - q_mat
+    pinball = np.where(err >= 0.0, probs[None, :] * err, (probs[None, :] - 1.0) * err)
+    return 2.0 * pinball.mean(axis=1)
+
+
+def weibull_params(
+    mu: float | np.ndarray,
+    sigma: float | np.ndarray,
+    p_zero: float | np.ndarray = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return zero-aware Weibull shape ``k``, scale ``lam``, and ``p_zero`` matched to ``(mu, sigma)``."""
+    m = np.maximum(0.5, np.asarray(mu, dtype=np.float64))
+    s = np.maximum(1.0, np.asarray(sigma, dtype=np.float64))
+    pz = np.clip(np.broadcast_to(np.asarray(p_zero, dtype=np.float64), m.shape), 0.0, 0.95)
+    m_pos = m / np.maximum(0.05, 1.0 - pz)
+    cv = np.clip(s / m_pos, _WCV_INC[0], _WCV_INC[-1])
+    k = np.interp(cv, _WCV_INC, _WK_DEC)
+    lam = m_pos / gamma_fn(1.0 + 1.0 / k)
+    return k, lam, pz
+
+
+def weibull_over_prob(
+    mu: float | np.ndarray,
+    sigma: float | np.ndarray,
+    line: float | np.ndarray,
+    *,
+    p_zero: float | np.ndarray = 0.0,
+) -> np.ndarray:
+    """Return P(X > line) under 0-parameter Zero-Aware Weibull matched to positive-part mean & std.
+
+    For NFL RB rushing yards (empirical skewness ~+0.62..+0.71 at CV~0.50), Gamma forces excessive
+    skewness (+1.01) causing systematic under-prediction on featured RB1 main lines; Weibull matches
+    the empirical shape directly with zero extra fitted parameters.
+    """
+    k, lam, pz = weibull_params(np.atleast_1d(mu), np.atleast_1d(sigma), p_zero)
+    ln = np.asarray(line, dtype=np.float64)
+    if np.ndim(ln) == 0:
+        if float(ln) < 0.0:
+            prob = np.ones_like(k, dtype=np.float64)
+        else:
+            prob = (1.0 - pz) * np.exp(-np.power(np.maximum(0.0, float(ln)) / lam, k))
+    else:
+        prob = np.where(ln < 0.0, 1.0, (1.0 - pz) * np.exp(-np.power(np.maximum(0.0, ln) / lam, k)))
+    out = np.clip(prob, 0.005, 0.995)
+    if np.ndim(mu) == 0 and np.ndim(sigma) == 0 and np.ndim(line) == 0:
+        return out[0]
+    return out
+
+
+def weibull_crps(
+    y: np.ndarray,
+    mu: np.ndarray,
+    sigma: np.ndarray,
+    *,
+    p_zero: np.ndarray | float = 0.0,
+    n_grid: int = 41,
+) -> np.ndarray:
+    """Deterministic quantile-grid CRPS for zero-inflated Weibull predictive distributions."""
+    yv = np.maximum(0.0, np.asarray(y, dtype=np.float64))
+    k, lam, pz = weibull_params(mu, sigma, p_zero)
+    probs = (np.arange(n_grid) + 0.5) / n_grid
+    u = np.clip((probs[None, :] - pz[:, None]) / np.maximum(0.05, 1.0 - pz[:, None]), 0.0, 1.0 - 1e-6)
+    q_mat = np.where(u <= 1e-9, 0.0, lam[:, None] * np.power(-np.log1p(-np.maximum(u, 1e-9)), 1.0 / k[:, None]))
     err = yv[:, None] - q_mat
     pinball = np.where(err >= 0.0, probs[None, :] * err, (probs[None, :] - 1.0) * err)
     return 2.0 * pinball.mean(axis=1)
@@ -322,7 +393,9 @@ def alt_line_ladder(
     for ln in grid:
         if prop in ("receptions", "passing_tds"):
             p = float(negbin_over_prob(mu, nb_r, ln))
-        elif prop in ("receiving_yards", "rushing_yards"):
+        elif prop == "rushing_yards":
+            p = float(weibull_over_prob(mu, sigma, ln, p_zero=p_zero))
+        elif prop == "receiving_yards":
             p = float(gamma_over_prob(mu, sigma, ln, p_zero=p_zero))
         elif prop == "passing_yards":
             p = float(normal_over_prob(mu, sigma, ln))

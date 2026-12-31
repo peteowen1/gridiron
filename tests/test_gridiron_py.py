@@ -738,3 +738,46 @@ def test_shadow_clv_alt_line_side_inference() -> None:
     ]:
         assert _norm_player_key(raw_a) == _norm_player_key(raw_b), f"Mismatch: {raw_a} vs {raw_b}"
         assert mod._norm_name(raw_a) == mod._norm_name(raw_b), f"Grader mismatch: {raw_a} vs {raw_b}"
+
+
+def test_weibull_sgp_parity_and_feature_cache(tmp_path) -> None:
+    from gridiron_py import weibull_crps, weibull_over_prob
+    from gridiron_py.feature_cache import (
+        compute_source_fingerprint,
+        dataframe_content_hash,
+        load_or_build_table,
+    )
+    from gridiron_py.player_props import compute_gamma_p_zero
+
+    # 1. Zero-Aware Weibull monotonicity, bounds, and positive CRPS
+    p25 = float(weibull_over_prob(60.0, 30.0, 24.5, p_zero=0.05))
+    p50 = float(weibull_over_prob(60.0, 30.0, 49.5, p_zero=0.05))
+    p80 = float(weibull_over_prob(60.0, 30.0, 79.5, p_zero=0.05))
+    assert 0.005 <= p80 < p50 < p25 <= 0.995
+    crps = weibull_crps(np.array([58.0, 0.0]), np.array([60.0, 15.0]), np.array([30.0, 12.0]), p_zero=np.array([0.04, 0.20]))
+    assert np.all(np.isfinite(crps)) and np.all(crps > 0.0)
+
+    # 2. Shared OOF logistic p_zero decreases monotonically with mu
+    pz_lo = float(compute_gamma_p_zero(5.0, p_zero_base=0.2, pz_intercept=-0.5, pz_slope=-0.8))
+    pz_hi = float(compute_gamma_p_zero(70.0, p_zero_base=0.2, pz_intercept=-0.5, pz_slope=-0.8))
+    assert 0.0 <= pz_hi < pz_lo <= 0.50
+
+    # 3. feature_cache fingerprint determinism & round-trip hit
+    src_f = tmp_path / "dummy.py"
+    src_f.write_text("x = 1\n", encoding="utf-8")
+    fp1 = compute_source_fingerprint([src_f], {"k": 1})
+    fp2 = compute_source_fingerprint([src_f], {"k": 1})
+    assert fp1 == fp2
+    src_f.write_text("x = 2\n", encoding="utf-8")
+    assert compute_source_fingerprint([src_f], {"k": 1}) != fp1
+
+    df_in = pd.DataFrame({"a": [1, 2, 3], "b": [1.5, 2.5, 3.5]})
+    assert dataframe_content_hash(df_in, order_invariant=True) == dataframe_content_hash(df_in.iloc[::-1], order_invariant=True)
+    calls = {"n": 0}
+    def _build() -> pd.DataFrame:
+        calls["n"] += 1
+        return df_in.copy()
+    d1, hit1 = load_or_build_table("unit_tbl", fp2, _build, cache_dir=tmp_path)
+    d2, hit2 = load_or_build_table("unit_tbl", fp2, _build, cache_dir=tmp_path)
+    assert (not hit1) and hit2 and calls["n"] == 1
+    assert np.allclose(d1["b"].to_numpy(), d2["b"].to_numpy())

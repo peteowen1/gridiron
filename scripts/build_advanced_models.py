@@ -23,6 +23,12 @@ import pandas as pd
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
+from gridiron_py.feature_cache import (
+    compute_source_fingerprint,
+    gridiron_source_paths,
+    load_or_build_table,
+    resolve_feature_cache_dir,
+)
 from gridiron_py.fourth_down_and_returns import (
     evaluate_and_rate_fourth_down_and_2pt,
     evaluate_and_rate_returns,
@@ -83,8 +89,76 @@ def _load_pbp_and_part(min_season: int = 2018, max_season: int = 2026) -> tuple[
     return pd.concat(pbps, ignore_index=True), pd.concat(parts, ignore_index=True)
 
 
-def build_season_futures(*, cache_dir: pathlib.Path = CACHE, n_sims: int = 10_000) -> tuple[pd.DataFrame, dict[str, Any]]:
+def _load_shared_match_features(
+    cache_dir: pathlib.Path,
+    *,
+    games: pd.DataFrame,
+    pw: pd.DataFrame | None,
+    pbp_t: pd.DataFrame | None,
+    injs: pd.DataFrame | None,
+    snaps: pd.DataFrame | None,
+    xrapm_asof: pd.DataFrame | None,
+    dcharts: pd.DataFrame | None,
+    fc_wx: pd.DataFrame | None,
+    players_bio: pd.DataFrame | None,
+    use_cache: bool = True,
+) -> tuple[pd.DataFrame, bool]:
+    """Load cached ``match_features`` shared with ``export_upcoming.py`` (zero duplicate 20s build)."""
+    def _build_raw() -> pd.DataFrame:
+        return build_nfl_match_features(
+            games, player_week=pw, pbp_team_game=pbp_t, injuries=injs, snap_counts=snaps,
+            xrapm_asof=xrapm_asof, depth_charts=dcharts, forecast_weather=fc_wx,
+            players_bio=players_bio, min_season=2018, include_upcoming=True,
+        )
+
+    if not use_cache:
+        return _build_raw(), False
+
+    match_data_paths = [
+        cache_dir / name
+        for name in (
+            "games.parquet",
+            "nfl_player_week_all.parquet",
+            "nfl_pbp_team_game.parquet",
+            "nfl_injuries_all.parquet",
+            "nfl_snap_counts_all.parquet",
+            "nfl_xrapm_by_season_asof.parquet",
+            "nfl_depth_charts_all.parquet",
+            "nfl_historical_forecast_weather.parquet",
+            "players.parquet",
+        )
+    ]
+    match_src_paths = gridiron_source_paths("match_model.py", "ratings.py", "weather.py", "distributions.py")
+    base_fp = compute_source_fingerprint(
+        match_src_paths,
+        extra_keys={"min_season": 2018, "include_upcoming": True},
+        data_paths=match_data_paths,
+    )
+
+    # First check if export_upcoming.py already cached match_features for this exact base_fp
+    cdir = resolve_feature_cache_dir(cache_dir)
+    ptr = cdir / f"match_features_latest__{base_fp}.json"
+    if ptr.exists():
+        try:
+            meta = json.loads(ptr.read_text(encoding="utf-8"))
+            full_fp = str(meta.get("full_fp", ""))
+            cand = cdir / f"match_features__{full_fp}.parquet"
+            if full_fp and cand.exists():
+                return pd.read_parquet(cand), True
+        except Exception:
+            pass
+
+    return load_or_build_table("match_features", base_fp, _build_raw, cache_dir=cache_dir)
+
+
+def build_season_futures(
+    *,
+    cache_dir: pathlib.Path = CACHE,
+    n_sims: int = 10_000,
+    use_cache: bool = True,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Build 10,000-sim NFL Season & 14-Team Playoff Futures using Match v7 healthy neutral ratings."""
+    t0 = time.perf_counter()
     games = pd.read_parquet(cache_dir / "games.parquet")
     snaps = pd.read_parquet(cache_dir / "nfl_snap_counts_all.parquet") if (cache_dir / "nfl_snap_counts_all.parquet").exists() else None
     pbp_t = pd.read_parquet(cache_dir / "nfl_pbp_team_game.parquet") if (cache_dir / "nfl_pbp_team_game.parquet").exists() else None
@@ -95,14 +169,30 @@ def build_season_futures(*, cache_dir: pathlib.Path = CACHE, n_sims: int = 10_00
     players_bio = pd.read_parquet(cache_dir / "players.parquet") if (cache_dir / "players.parquet").exists() else None
     fc_wx = pd.read_parquet(cache_dir / "nfl_historical_forecast_weather.parquet") if (cache_dir / "nfl_historical_forecast_weather.parquet").exists() else None
 
-    mdf_all = build_nfl_match_features(
-        games, player_week=pw, pbp_team_game=pbp_t, injuries=injs, snap_counts=snaps,
-        xrapm_asof=xrapm_asof, depth_charts=dcharts, forecast_weather=fc_wx,
-        players_bio=players_bio, min_season=2018, include_upcoming=True,
+    mdf_all, mdf_hit = _load_shared_match_features(
+        cache_dir,
+        games=games, pw=pw, pbp_t=pbp_t, injs=injs, snaps=snaps,
+        xrapm_asof=xrapm_asof, dcharts=dcharts, fc_wx=fc_wx,
+        players_bio=players_bio, use_cache=use_cache,
     )
     comp_m = mdf_all[mdf_all["actual_margin"].notna()]
     mm_v7 = fit_nfl_match_model(mdf_all, train_min_season=2018, train_max_season=int(comp_m["season"].max()))
-    rr = build_causal_ridge_team_ratings(games, pbp_team_game=pbp_t, min_season=2018)
+
+    rr_fp = compute_source_fingerprint(
+        gridiron_source_paths("ratings.py"),
+        extra_keys={"min_season": 2018, "rating_config": "default"},
+        data_paths=[cache_dir / "games.parquet", cache_dir / "nfl_pbp_team_game.parquet"],
+    )
+    if use_cache:
+        rr, rr_hit = load_or_build_table(
+            "ridge_ratings_default",
+            rr_fp,
+            lambda: build_causal_ridge_team_ratings(games, pbp_team_game=pbp_t, min_season=2018),
+            cache_dir=cache_dir,
+        )
+    else:
+        rr = build_causal_ridge_team_ratings(games, pbp_team_game=pbp_t, min_season=2018)
+        rr_hit = False
 
     target_season = int(games[games["game_type"] == "REG"]["season"].max())
     latest_t, latest_sd = build_causal_season_team_ratings(
@@ -148,6 +238,8 @@ def build_season_futures(*, cache_dir: pathlib.Path = CACHE, n_sims: int = 10_00
         "n_reg_remaining": int(reg_s["home_score"].isna().sum()),
         "sb_sum_pct": round(sb_sum, 2),
         "playoffs_sum_pct": round(po_sum, 2),
+        "cache_hits": {"match_features": mdf_hit, "ridge_ratings": rr_hit},
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
     print(f"\n=== 6) {target_season} NFL {n_sims:,}-SIM SEASON & PLAYOFF FUTURES ===")
     print(" ", fut_meta)
@@ -155,7 +247,7 @@ def build_season_futures(*, cache_dir: pathlib.Path = CACHE, n_sims: int = 10_00
     return fut_df, fut_meta
 
 
-def build_all_advanced_models(*, cache_dir: pathlib.Path = CACHE, n_sims: int = 10_000) -> dict[str, Any]:
+def build_all_advanced_models(*, cache_dir: pathlib.Path = CACHE, n_sims: int = 10_000, use_cache: bool = True) -> dict[str, Any]:
     t0 = time.perf_counter()
     games = pd.read_parquet(cache_dir / "games.parquet")
     snaps = pd.read_parquet(cache_dir / "nfl_snap_counts_all.parquet")
@@ -226,7 +318,7 @@ def build_all_advanced_models(*, cache_dir: pathlib.Path = CACHE, n_sims: int = 
     print(pr_df[pr_df["last_season"] >= 2025].head(5)[["player_name", "last_team", "returns_eff", "avg_ret_yds", "ret_yds_oe_per_att", "ret_pts_per_game"]].to_string(index=False))
 
     # 6) 10,000-Sim Vectorized NFL Season & 14-Team Playoff Futures Simulator
-    _, summary["futures"] = build_season_futures(cache_dir=cache_dir, n_sims=n_sims)
+    _, summary["futures"] = build_season_futures(cache_dir=cache_dir, n_sims=n_sims, use_cache=use_cache)
 
     (cache_dir / "nfl_advanced_models_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"\nAll 6 advanced models built & verified in {time.perf_counter() - t0:.1f}s!")
@@ -239,8 +331,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Build & verify advanced NFL modules and season futures.")
     ap.add_argument("--futures-only", action="store_true", help="Only rebuild 10,000-sim nfl_season_futures.parquet")
     ap.add_argument("--n-sims", type=int, default=10_000, help="Monte Carlo simulations (default 10000)")
+    ap.add_argument("--no-cache", action="store_true", help="Bypass feature_cache and force full cold rebuild.")
     args = ap.parse_args()
     if args.futures_only:
-        build_season_futures(n_sims=args.n_sims)
+        build_season_futures(n_sims=args.n_sims, use_cache=(not args.no_cache))
     else:
-        build_all_advanced_models(n_sims=args.n_sims)
+        build_all_advanced_models(n_sims=args.n_sims, use_cache=(not args.no_cache))
