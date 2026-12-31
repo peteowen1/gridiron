@@ -363,9 +363,11 @@ def build_nfl_match_features(
     depth_charts: pd.DataFrame | None = None,
     forecast_weather: pd.DataFrame | None = None,
     players_bio: pd.DataFrame | None = None,
+    ridge_ratings: pd.DataFrame | None = None,
     min_season: int = 2018,
     include_upcoming: bool = False,
     config: NFLMatchConfig | None = None,
+    checkpoint_cache_dir: str | Any | None = None,
 ) -> pd.DataFrame:
     """Build strictly causal pre-game NFL match features (gameday < current_gameday).
 
@@ -413,13 +415,14 @@ def build_nfl_match_features(
     g["h_canon"] = g["home_team"].astype(str).replace(team_map)
     g["a_canon"] = g["away_team"].astype(str).replace(team_map)
 
-    rr = build_causal_ridge_team_ratings(
-        games, pbp_team_game=pbp_team_game, min_season=min_season, config=cfg.rating_config
-    )
+    if ridge_ratings is not None and not ridge_ratings.empty:
+        rr = ridge_ratings
+    else:
+        rr = build_causal_ridge_team_ratings(
+            games, pbp_team_game=pbp_team_game, min_season=min_season, config=cfg.rating_config
+        )
     g = g.merge(rr, on="game_id", how="left")
 
-    # Strictly causal pre-game playoff/division/bye leverage for late regular-season weeks (>= 14)
-    lev_map = compute_causal_playoff_leverage(g, rr, min_week=14, n_sims=500)
     reg_max_wk: dict[int, int] = {}
     if "game_type" in g.columns:
         reg_sub = g[g["game_type"].astype(str).str.upper() == "REG"]
@@ -497,11 +500,14 @@ def build_nfl_match_features(
                 break
         return val
 
-    # Unified strictly causal depth-chart starters (both 2018-2024 & 2025+ schemas, strictly < gameday_dt!)
+    # Unified strictly causal depth-chart starters (built lazily for seasons present in g_iter!)
     dc_old_map: dict[tuple[int, int, str], list[tuple[str, float, str]]] = {}
     dc_new_by_tm: dict[str, list[tuple[pd.Timestamp, list[tuple[str, float, str]]]]] = {}
-    if has_xrapm and depth_charts is not None and not depth_charts.empty and "gsis_id" in depth_charts.columns:
-        if "season" in depth_charts.columns and "depth_position" in depth_charts.columns:
+
+    def _populate_depth_charts(min_iter_sea: int, max_iter_sea: int) -> None:
+        if not (has_xrapm and depth_charts is not None and not depth_charts.empty and "gsis_id" in depth_charts.columns):
+            return
+        if min_iter_sea <= 2024 and "season" in depth_charts.columns and "depth_position" in depth_charts.columns:
             dc_o = depth_charts[depth_charts["season"].notna() & depth_charts["gsis_id"].notna()].copy()
             if not dc_o.empty:
                 dc_o["tm_c"] = dc_o["club_code"].astype(str).replace(team_map)
@@ -510,7 +516,7 @@ def build_nfl_match_features(
                 dc_o = dc_o[dc_o["rk"] <= 2]
                 for (s_k, w_k, t_k), grp_dc in dc_o.groupby(["season", "week", "tm_c"]):
                     dc_old_map[(int(s_k), int(w_k), str(t_k))] = list(zip(grp_dc["gsis_id"].astype(str), grp_dc["rk"].astype(float), grp_dc["pu"].astype(str)))
-        if "pos_abb" in depth_charts.columns and "dt" in depth_charts.columns:
+        if max_iter_sea >= 2025 and "pos_abb" in depth_charts.columns and "dt" in depth_charts.columns:
             dc_n = depth_charts[depth_charts["pos_abb"].notna() & depth_charts["gsis_id"].notna() & depth_charts["dt"].notna()].copy()
             if not dc_n.empty:
                 dc_n["tm_c"] = dc_n["team"].astype(str).replace(team_map)
@@ -552,16 +558,20 @@ def build_nfl_match_features(
                 out_by_swt[(int(s_v), int(w_v), str(t_v))].add(str(gid_i))
 
     sc_by_day: dict[float, pd.DataFrame] = {}
-    if has_xrapm and snap_counts is not None and not snap_counts.empty and "gsis_id" in snap_counts.columns:
-        g_ord_map = g[["game_id", "gameday_ord"]].drop_duplicates("game_id")
-        scs = snap_counts[["game_id", "team", "gsis_id", "offense_pct", "defense_pct", "position"]].merge(
-            g_ord_map, on="game_id", how="inner"
-        )
-        scs["team_canon"] = scs["team"].astype(str).replace(team_map)
-        scs["offense_pct"] = pd.to_numeric(scs["offense_pct"], errors="coerce").fillna(0.0)
-        scs["defense_pct"] = pd.to_numeric(scs["defense_pct"], errors="coerce").fillna(0.0)
-        scs["pos_u"] = scs["position"].astype(str).str.upper()
-        sc_by_day = {float(d): grp for d, grp in scs.groupby("gameday_ord", sort=True)}
+
+    def _populate_sc_by_day(g_target: pd.DataFrame) -> None:
+        if has_xrapm and snap_counts is not None and not snap_counts.empty and "gsis_id" in snap_counts.columns:
+            g_ord_map = g_target[["game_id", "gameday_ord"]].drop_duplicates("game_id")
+            scs = snap_counts[["game_id", "team", "gsis_id", "offense_pct", "defense_pct", "position"]].merge(
+                g_ord_map, on="game_id", how="inner"
+            )
+            scs["team_canon"] = scs["team"].astype(str).replace(team_map)
+            scs["offense_pct"] = pd.to_numeric(scs["offense_pct"], errors="coerce").fillna(0.0)
+            scs["defense_pct"] = pd.to_numeric(scs["defense_pct"], errors="coerce").fillna(0.0)
+            scs["pos_u"] = scs["position"].astype(str).str.upper()
+            sc_by_day.clear()
+            for d, grp_s in scs.groupby("gameday_ord", sort=True):
+                sc_by_day[float(d)] = grp_s
 
     qb_draft_pick: dict[str, float] = {}
     qb_rookie_season: dict[str, int] = {}
@@ -578,8 +588,97 @@ def build_nfl_match_features(
     # Per-team active roster tracker: pid -> [last_ord, last_sea, ewma_opct, ewma_dpct, pos_u, n_cur_sea]
     tm_roster: dict[str, dict[str, list[Any]]] = defaultdict(dict)
 
+    # Optional completed-season boundary checkpoint: caches (< live_season) rows + end-of-season
+    # causal state so new-week / live-ESPN rebuilds replay ONLY live_season (~11% of games, bit-exact!)
+    ckpt_hist_df: pd.DataFrame | None = None
+    ckpt_save_spec: tuple[str, str, float] | None = None
+    g_iter = g
+    if checkpoint_cache_dir is not None and not g.empty:
+        live_season = int(g["season"].max())
+        g_hist = g[g["season"] < live_season]
+        g_live = g[g["season"] >= live_season]
+        if (
+            not g_hist.empty
+            and not g_live.empty
+            and float(g_hist["gameday_ord"].max()) < float(g_live["gameday_ord"].min())
+        ):
+            import copy as _copy
+            from .feature_cache import (
+                compute_source_fingerprint,
+                dataframe_content_hash,
+                gridiron_source_paths,
+                load_or_build_checkpoint,
+            )
+
+            hist_max_ord = float(g_hist["gameday_ord"].max())
+            hist_gids = set(g_hist["game_id"].astype(str))
+            hist_sc_n = int(snap_counts["game_id"].isin(hist_gids).sum()) if (has_xrapm and snap_counts is not None and not snap_counts.empty and "game_id" in snap_counts.columns) else 0
+            dc_hist_sig = (
+                int(len(depth_charts[depth_charts["season"] < live_season]))
+                if (has_xrapm and depth_charts is not None and not depth_charts.empty and "season" in depth_charts.columns)
+                else 0
+            )
+            dc_new_sig = (
+                int(depth_charts["pos_abb"].notna().sum())
+                if (has_xrapm and depth_charts is not None and not depth_charts.empty and "pos_abb" in depth_charts.columns and live_season > 2025)
+                else 0
+            )
+            ckpt_fp = compute_source_fingerprint(
+                gridiron_source_paths("match_model.py", "ratings.py", "weather.py", "simulator.py", "distributions.py"),
+                extra_keys={
+                    "kind": "match_season_ckpt_v2",
+                    "min_season": int(min_season),
+                    "live_season": live_season,
+                    "cfg": cfg,
+                    "g_hist_hash": dataframe_content_hash(g_hist),
+                    "hist_qb_n": sum(1 for (gid_k, _) in qb_stats if gid_k in hist_gids),
+                    "hist_out_n": sum(len(v) for (s_k, _, _), v in out_by_swt.items() if s_k < live_season),
+                    "hist_sc_n": hist_sc_n,
+                    "has_xrapm": has_xrapm,
+                    "n_xr_off": len(xr_off_by_pid),
+                    "n_xr_def": len(xr_def_by_pid),
+                    "dc_hist_sig": dc_hist_sig,
+                    "dc_new_sig": dc_new_sig,
+                    "n_qb_dp": len(qb_draft_pick),
+                },
+            )
+            ckpt_name = f"match_hist_pre_{live_season}"
+            # Try fast load first (returns hit=True without rebuilding)
+            _sentinel_called = {"called": False}
+
+            def _noop_miss() -> tuple[pd.DataFrame, dict[str, Any]]:
+                _sentinel_called["called"] = True
+                raise RuntimeError("cache_miss")
+
+            try:
+                loaded_df, loaded_st, _ = load_or_build_checkpoint(
+                    ckpt_name, ckpt_fp, _noop_miss, cache_dir=checkpoint_cache_dir
+                )
+                ckpt_hist_df = loaded_df
+                st_c = _copy.deepcopy(loaded_st)
+                qb_epa_hist.clear(); qb_epa_hist.update(st_c["qb_epa_hist"])
+                tm_qb_counts.clear(); tm_qb_counts.update(st_c["tm_qb_counts"])
+                tm_qb_recent.clear(); tm_qb_recent.update(st_c["tm_qb_recent"])
+                tm_wk1_qb.clear(); tm_wk1_qb.update(st_c["tm_wk1_qb"])
+                tm_wins.clear(); tm_wins.update(st_c["tm_wins"])
+                tm_games.clear(); tm_games.update(st_c["tm_games"])
+                tm_roster.clear(); tm_roster.update(st_c["tm_roster"])
+                bu_roll_off.clear(); bu_roll_off.update(st_c["bu_roll_off"])
+                bu_roll_def.clear(); bu_roll_def.update(st_c["bu_roll_def"])
+                bu_roll_n.clear(); bu_roll_n.update(st_c["bu_roll_n"])
+                g_iter = g_live
+            except RuntimeError:
+                ckpt_save_spec = (ckpt_name, ckpt_fp, hist_max_ord)
+
+    if not g_iter.empty:
+        _populate_depth_charts(int(g_iter["season"].min()), int(g_iter["season"].max()))
+        _populate_sc_by_day(g_iter)
+
+    # Strictly causal pre-game playoff/division/bye leverage for late regular-season weeks (>= 14)
+    lev_map = compute_causal_playoff_leverage(g_iter, rr, min_week=14, n_sims=500)
+
     rows: list[dict[str, Any]] = []
-    for day_ord, grp in g.groupby("gameday_ord", sort=True):
+    for day_ord, grp in g_iter.groupby("gameday_ord", sort=True):
         day_ord_f = float(day_ord)
         for r in grp.itertuples(index=False):
             ht, at = str(r.h_canon), str(r.a_canon)
@@ -927,6 +1026,35 @@ def build_nfl_match_features(
             for k_ts in day_teams_seen:
                 bu_roll_n[k_ts] += 1
 
+        if ckpt_save_spec is not None and day_ord_f == ckpt_save_spec[2]:
+            import copy as _copy
+            from .feature_cache import load_or_build_checkpoint
+
+            _c_name, _c_fp, _ = ckpt_save_spec
+            _snap_df = pd.DataFrame(rows)
+            _snap_st = _copy.deepcopy({
+                "qb_epa_hist": qb_epa_hist,
+                "tm_qb_counts": tm_qb_counts,
+                "tm_qb_recent": tm_qb_recent,
+                "tm_wk1_qb": tm_wk1_qb,
+                "tm_wins": tm_wins,
+                "tm_games": tm_games,
+                "tm_roster": tm_roster,
+                "bu_roll_off": bu_roll_off,
+                "bu_roll_def": bu_roll_def,
+                "bu_roll_n": bu_roll_n,
+            })
+            load_or_build_checkpoint(
+                _c_name,
+                _c_fp,
+                lambda _d=_snap_df, _s=_snap_st: (_d, _s),
+                cache_dir=checkpoint_cache_dir,
+                force_rebuild=True,
+            )
+            ckpt_save_spec = None
+
+    if ckpt_hist_df is not None:
+        return pd.concat([ckpt_hist_df, pd.DataFrame(rows)], ignore_index=True)
     return pd.DataFrame(rows)
 
 

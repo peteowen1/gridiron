@@ -199,13 +199,32 @@ def export_upcoming_nfl(
 
     cache_hits: dict[str, bool] = {}
 
-    # 1) Build match features including upcoming unplayed games (Match v7 + Draft-Capital QB Prior + Open-Meteo Forecast Parity)
+    # 0) Shared causal Ridge ratings (reused by both Match v9 & Player Props v2.7!)
+    rr_fp = compute_source_fingerprint(
+        gridiron_source_paths("ratings.py"),
+        extra_keys={"min_season": 2018, "rating_config": "default"},
+        data_paths=[cache_dir / "games.parquet", cache_dir / "nfl_pbp_team_game.parquet"],
+    )
+    if use_cache:
+        rr, cache_hits["ridge_ratings"] = load_or_build_table(
+            "ridge_ratings_default",
+            rr_fp,
+            lambda: build_causal_ridge_team_ratings(games, pbp_team_game=pbp_t, min_season=2018),
+            cache_dir=cache_dir,
+        )
+    else:
+        rr = build_causal_ridge_team_ratings(games, pbp_team_game=pbp_t, min_season=2018)
+        cache_hits["ridge_ratings"] = False
+
+    # 1) Build match features including upcoming unplayed games (Match v9 + Season-Boundary Checkpoint)
     def _build_mdf() -> pd.DataFrame:
         return build_nfl_match_features(
             games, player_week=pw, pbp_team_game=pbp_t,
             injuries=injs_live, snap_counts=snaps, xrapm_asof=xrapm_asof,
             depth_charts=dcharts, forecast_weather=fc_wx, players_bio=players,
+            ridge_ratings=rr,
             min_season=2018, include_upcoming=True,
+            checkpoint_cache_dir=cache_dir if use_cache else None,
         )
 
     if use_cache:
@@ -234,9 +253,14 @@ def export_upcoming_nfl(
             if not is_stadium_enclosed(r0["roof"], str(r0["home_team"])):
                 w = float(np.clip(fc["wind_mph"], 0.0, 35.0))
                 t_f = float(fc["temp_f"])
+                cold_v = max(0.0, 40.0 - t_f)
                 up_mdf.loc[idx, "outdoor_wind"] = w
                 up_mdf.loc[idx, "wind_excess"] = max(0.0, w - 10.0)
-                up_mdf.loc[idx, "outdoor_cold"] = max(0.0, 40.0 - t_f)
+                up_mdf.loc[idx, "outdoor_cold"] = cold_v
+                if "wind_cold_int" in up_mdf.columns:
+                    up_mdf.loc[idx, "wind_cold_int"] = (w * cold_v) / 100.0
+                if "outdoor_precip" in up_mdf.columns and fc.get("precip_mm") is not None:
+                    up_mdf.loc[idx, "outdoor_precip"] = math.log1p(float(np.clip(fc["precip_mm"], 0.0, 20.0)))
 
     # Fit Champion v4 Match Model on ALL completed games through max_season
     mm = fit_nfl_match_model(mdf_all, train_min_season=2018, train_max_season=max_season)
@@ -333,22 +357,6 @@ def export_upcoming_nfl(
             })
 
     # 2) Build historical player features + latest causal state, fit 6-prop 3-family ensemble on all completed games
-    rr_fp = compute_source_fingerprint(
-        gridiron_source_paths("ratings.py"),
-        extra_keys={"min_season": 2018, "rating_config": "default"},
-        data_paths=[cache_dir / "games.parquet", cache_dir / "nfl_pbp_team_game.parquet"],
-    )
-    if use_cache:
-        rr, cache_hits["ridge_ratings"] = load_or_build_table(
-            "ridge_ratings_default",
-            rr_fp,
-            lambda: build_causal_ridge_team_ratings(games, pbp_team_game=pbp_t, min_season=2018),
-            cache_dir=cache_dir,
-        )
-    else:
-        rr = build_causal_ridge_team_ratings(games, pbp_team_game=pbp_t, min_season=2018)
-        cache_hits["ridge_ratings"] = False
-
     mscript_fp = compute_source_fingerprint(
         match_src_paths,
         extra_keys={"min_season": 2018, "n_completed": int(len(comp))},
@@ -414,6 +422,7 @@ def export_upcoming_nfl(
             ngs_passing=ngs_p, ngs_rushing=ngs_ru, ngs_receiving=ngs_re,
             depth_charts=dcharts, xrapm_asof=xrapm_asof,
             return_state=True,
+            checkpoint_cache_dir=cache_dir if use_cache else None,
         )
         assert isinstance(out, tuple)
         return out

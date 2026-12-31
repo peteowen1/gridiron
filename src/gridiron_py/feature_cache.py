@@ -519,9 +519,9 @@ def overlay_live_injuries_on_prop_state(
             is_lim = "limited" in p_s
             if r_s in ("out", "doubtful") or (r_s == "questionable" and is_dnp):
                 out_by_swt[(si, wi, str(t_v))].add(sg)
-            if r_s == "questionable" or is_lim or is_dnp:
+            if r_s in ("questionable", "doubtful") or is_lim or is_dnp:
                 self_inj[(si, wi, sg)] = (
-                    1.0 if r_s == "questionable" else 0.0,
+                    1.0 if r_s in ("questionable", "doubtful") else 0.0,
                     1.0 if is_lim else 0.0,
                     1.0 if is_dnp else 0.0,
                 )

@@ -1445,6 +1445,7 @@ def _build_causal_state_and_features(
     depth_charts: pd.DataFrame | None = None,
     xrapm_asof: pd.DataFrame | None = None,
     return_state: bool = False,
+    checkpoint_cache_dir: str | Any | None = None,
 ) -> pd.DataFrame | tuple[pd.DataFrame, dict[str, Any]]:
     cfg = config or NFLPropConfig()
     team_map = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
@@ -1748,230 +1749,316 @@ def _build_causal_state_and_features(
     qb_epa_st = defaultdict(lambda: _ScalarEWMA(14.0))
     tm_qb_cnt: dict[tuple[int, str], Counter] = defaultdict(Counter)
 
-    out_rows: list[dict[str, Any]] = []
-    for day_ord, day_grp in df.groupby("gameday_ord", sort=True):
-        day_ord_f = float(day_ord)
-        # Precompute per-(game_id, team) OL/Front-7 xRAPM strictly BEFORE updating day_ord
-        ol_day_cache: dict[tuple[int, int, str], float] = {}
-        f7_day_cache: dict[tuple[int, int, str], float] = {}
+    def _run_prop_days(df_slice: pd.DataFrame) -> list[dict[str, Any]]:
+        slice_rows: list[dict[str, Any]] = []
+        for day_ord, day_grp in df_slice.groupby("gameday_ord", sort=True):
+            day_ord_f = float(day_ord)
+            # Precompute per-(game_id, team) OL/Front-7 xRAPM strictly BEFORE updating day_ord
+            ol_day_cache: dict[tuple[int, int, str], float] = {}
+            f7_day_cache: dict[tuple[int, int, str], float] = {}
 
-        def _get_ol_xr(sea_i: int, wk_i: int, tm_c: str) -> float:
-            k = (sea_i, wk_i, tm_c)
-            if k not in ol_day_cache:
-                outs = out_by_swt.get(k, set())
-                vals = [
-                    _causal_xr_rush(xr_rush_off, xr_rush_off_by_pid, sea_i, p_o) * lpct
-                    for p_o, (lord, lpct) in tm_last_ol[tm_c].items()
-                    if (day_ord_f - lord) <= 35.0 and p_o not in outs and lpct >= 0.35
-                ]
-                ol_day_cache[k] = float(sum(vals)) if vals else 0.0
-            return ol_day_cache[k]
+            def _get_ol_xr(sea_i: int, wk_i: int, tm_c: str) -> float:
+                k = (sea_i, wk_i, tm_c)
+                if k not in ol_day_cache:
+                    outs = out_by_swt.get(k, set())
+                    vals = [
+                        _causal_xr_rush(xr_rush_off, xr_rush_off_by_pid, sea_i, p_o) * lpct
+                        for p_o, (lord, lpct) in tm_last_ol[tm_c].items()
+                        if (day_ord_f - lord) <= 35.0 and p_o not in outs and lpct >= 0.35
+                    ]
+                    ol_day_cache[k] = float(sum(vals)) if vals else 0.0
+                return ol_day_cache[k]
 
-        def _get_f7_xr(sea_i: int, wk_i: int, opp_c: str) -> float:
-            k = (sea_i, wk_i, opp_c)
-            if k not in f7_day_cache:
-                outs = out_by_swt.get(k, set())
-                vals = [
-                    _causal_xr_rush(xr_rush_def, xr_rush_def_by_pid, sea_i, p_d) * lpct
-                    for p_d, (lord, lpct) in tm_last_f7[opp_c].items()
-                    if (day_ord_f - lord) <= 35.0 and p_d not in outs and lpct >= 0.25
-                ]
-                f7_day_cache[k] = float(sum(vals)) if vals else 0.0
-            return f7_day_cache[k]
+            def _get_f7_xr(sea_i: int, wk_i: int, opp_c: str) -> float:
+                k = (sea_i, wk_i, opp_c)
+                if k not in f7_day_cache:
+                    outs = out_by_swt.get(k, set())
+                    vals = [
+                        _causal_xr_rush(xr_rush_def, xr_rush_def_by_pid, sea_i, p_d) * lpct
+                        for p_d, (lord, lpct) in tm_last_f7[opp_c].items()
+                        if (day_ord_f - lord) <= 35.0 and p_d not in outs and lpct >= 0.25
+                    ]
+                    f7_day_cache[k] = float(sum(vals)) if vals else 0.0
+                return f7_day_cache[k]
 
-        for r in day_grp.itertuples(index=False):
-            sea_i, wk_i = int(r.season), int(r.week)
-            gid_s, tm_c, opp_c = str(r.game_id), str(r.team_canon), str(r.opp_canon)
-            rec = _extract_player_feature_dict(
-                game_id=gid_s, season=sea_i, week=wk_i,
-                gameday_dt=r.gameday_dt, day_ord=day_ord_f,
-                pid=str(r.player_id),
-                player_name=str(getattr(r, "player_display_name", getattr(r, "player_name", r.player_id))),
-                pos=str(r.position), team_raw=str(r.team), opp_raw=str(r.opponent_team),
-                tm=tm_c, opp=opp_c, team_qb_id=str(r.team_qb_id),
-                is_home=float(r.is_home), is_dome=float(r.is_dome),
-                outdoor_wind=float(r.outdoor_wind), wind_excess=float(r.wind_excess),
-                outdoor_cold=float(r.outdoor_cold), rest_diff=float(r.rest_diff),
-                script_total=float(r.script_total), script_team_pts=float(r.script_team_pts),
-                script_team_spread=float(r.script_team_spread),
-                opp_ridge_pass_def=float(r.opp_ridge_pass_def),
-                opp_ridge_rush_def=float(r.opp_ridge_rush_def),
-                opp_ridge_pts_def=float(r.opp_ridge_pts_def),
-                p_state=p_state, opp_pass=opp_pass, opp_ptd=opp_ptd, opp_rush=opp_rush,
-                opp_rec=opp_rec, opp_td=opp_td, tm_proe=tm_proe, tm_plays=tm_plays,
-                tm_rz_tr=tm_rz_tr, opp_sack=opp_sack, qb_epa_st=qb_epa_st,
-                tm_qb_cnt=tm_qb_cnt, out_by_swt=out_by_swt, self_inj=self_inj,
-                bio_birth=bio_birth, bio_rookie=bio_rookie, bio_draft=bio_draft,
-                pk_f=pk_f, pk_s=pk_s,
-                tm_rb_car_hist=tm_rb_car_hist,
-                rb_dc_map=rb_dc.get((gid_s, tm_c)),
-                pos_starter_map=pos_dc.get((gid_s, tm_c, str(r.position))),
-                ol_xr_rush=_get_ol_xr(sea_i, wk_i, tm_c),
-                f7_xr_rush=_get_f7_xr(sea_i, wk_i, opp_c),
+            for r in day_grp.itertuples(index=False):
+                sea_i, wk_i = int(r.season), int(r.week)
+                gid_s, tm_c, opp_c = str(r.game_id), str(r.team_canon), str(r.opp_canon)
+                rec = _extract_player_feature_dict(
+                    game_id=gid_s, season=sea_i, week=wk_i,
+                    gameday_dt=r.gameday_dt, day_ord=day_ord_f,
+                    pid=str(r.player_id),
+                    player_name=str(getattr(r, "player_display_name", getattr(r, "player_name", r.player_id))),
+                    pos=str(r.position), team_raw=str(r.team), opp_raw=str(r.opponent_team),
+                    tm=tm_c, opp=opp_c, team_qb_id=str(r.team_qb_id),
+                    is_home=float(r.is_home), is_dome=float(r.is_dome),
+                    outdoor_wind=float(r.outdoor_wind), wind_excess=float(r.wind_excess),
+                    outdoor_cold=float(r.outdoor_cold), rest_diff=float(r.rest_diff),
+                    script_total=float(r.script_total), script_team_pts=float(r.script_team_pts),
+                    script_team_spread=float(r.script_team_spread),
+                    opp_ridge_pass_def=float(r.opp_ridge_pass_def),
+                    opp_ridge_rush_def=float(r.opp_ridge_rush_def),
+                    opp_ridge_pts_def=float(r.opp_ridge_pts_def),
+                    p_state=p_state, opp_pass=opp_pass, opp_ptd=opp_ptd, opp_rush=opp_rush,
+                    opp_rec=opp_rec, opp_td=opp_td, tm_proe=tm_proe, tm_plays=tm_plays,
+                    tm_rz_tr=tm_rz_tr, opp_sack=opp_sack, qb_epa_st=qb_epa_st,
+                    tm_qb_cnt=tm_qb_cnt, out_by_swt=out_by_swt, self_inj=self_inj,
+                    bio_birth=bio_birth, bio_rookie=bio_rookie, bio_draft=bio_draft,
+                    pk_f=pk_f, pk_s=pk_s,
+                    tm_rb_car_hist=tm_rb_car_hist,
+                    rb_dc_map=rb_dc.get((gid_s, tm_c)),
+                    pos_starter_map=pos_dc.get((gid_s, tm_c, str(r.position))),
+                    ol_xr_rush=_get_ol_xr(sea_i, wk_i, tm_c),
+                    f7_xr_rush=_get_f7_xr(sea_i, wk_i, opp_c),
+                )
+                rec["passing_yards"] = float(r.passing_yards)
+                rec["passing_tds"] = float(r.passing_tds)
+                rec["rushing_yards"] = float(r.rushing_yards)
+                rec["receiving_yards"] = float(r.receiving_yards)
+                rec["receptions"] = float(r.receptions)
+                rec["anytime_td"] = float(r.anytime_td)
+                # Clean full-game training indicator for QB passing_yards & actual carries target for RB decomposition
+                # (NEVER used as features or eval filters!)
+                rec["_act_full_qb_game"] = 1.0 if (float(r.offense_pct) >= 0.70 or float(r.attempts) >= 18.0) else 0.0
+                rec["_act_carries"] = float(r.carries)
+                slice_rows.append(rec)
+
+            opp_p_g: dict[tuple[str, str], float] = defaultdict(float)
+            opp_ptd_g: dict[tuple[str, str], float] = defaultdict(float)
+            opp_ru_g: dict[tuple[str, str], float] = defaultdict(float)
+            opp_rc_g: dict[tuple[str, str], float] = defaultdict(float)
+            opp_td_g: dict[tuple[str, str], float] = defaultdict(float)
+            tm_rb_car_g: dict[tuple[str, str], float] = defaultdict(float)
+            seen_tm_games: set[tuple[str, str, int, str]] = set()
+
+            for r in day_grp.itertuples(index=False):
+                if str(r.position) == "RB":
+                    tm_rb_car_g[(str(r.game_id), str(r.team_canon))] += float(r.carries)
+
+            for (_, tm_c), tot_c in tm_rb_car_g.items():
+                if tot_c >= 4.0:
+                    tm_rb_car_hist[tm_c].append(tot_c)
+                    if len(tm_rb_car_hist[tm_c]) > 16:
+                        del tm_rb_car_hist[tm_c][:-16]
+
+            for r in day_grp.itertuples(index=False):
+                pid = str(r.player_id)
+                st = p_state.get(pid)
+                if st is None:
+                    st = _new_player_state()
+                    p_state[pid] = st
+                st["n"] += 1
+                st["last_ord"] = day_ord_f
+                tm_c = str(r.team_canon)
+                st["last_team"] = tm_c
+                st["last_pos"] = str(r.position)
+                st["last_name"] = str(getattr(r, "player_display_name", getattr(r, "player_name", pid)))
+                tot_rb_c = tm_rb_car_g.get((str(r.game_id), tm_c), 0.0)
+                csh_v = float(np.clip(float(r.carries) / max(1.0, tot_rb_c), 0.0, 1.0)) if (str(r.position) == "RB" and tot_rb_c >= 4.0) else 0.0
+                # Skip Week 18 clinched-starter rest cameos (<35% snaps despite >=55% slow snap share)
+                # so 1-drive regular-season finales never corrupt playoff fast-role & EWMA histories
+                is_wk18_rest_cameo = (int(r.week) == 18 and st["snap_s"].get(0.40, pk_s) >= 0.55 and float(r.offense_pct) < 0.35)
+                prev_sn_4 = float(np.mean(st["h_sn"][-4:])) if st["h_sn"] else 0.0
+                is_rb_inj_exit = (
+                    str(r.position) == "RB"
+                    and prev_sn_4 >= 0.45
+                    and float(r.offense_pct) < 0.22
+                    and float(r.carries) <= 5.0
+                )
+                if not is_wk18_rest_cameo:
+                    st["h_car"].append(float(r.carries))
+                    st["h_ry"].append(float(r.rushing_yards))
+                    st["h_sn"].append(float(r.offense_pct))
+                    st["h_csh"].append(csh_v)
+                    st["h_tm"].append(tm_c)
+                    if not is_rb_inj_exit:
+                        st["hc_car"].append(float(r.carries))
+                        st["hc_ry"].append(float(r.rushing_yards))
+                        st["hc_csh"].append(csh_v)
+                        st["hc_tm"].append(tm_c)
+                        if len(st["hc_car"]) > 12:
+                            del st["hc_car"][:-12]; del st["hc_ry"][:-12]; del st["hc_csh"][:-12]; del st["hc_tm"][:-12]
+                    st["h_tgt"].append(float(r.targets))
+                    st["h_rcy"].append(float(r.receiving_yards))
+                    st["h_rec"].append(float(r.receptions))
+                    if len(st["h_car"]) > 12:
+                        del st["h_car"][:-12]; del st["h_ry"][:-12]; del st["h_sn"][:-12]; del st["h_csh"][:-12]; del st["h_tm"][:-12]
+                        del st["h_tgt"][:-12]; del st["h_rcy"][:-12]; del st["h_rec"][:-12]
+                    st["tgt_f"].update(float(r.targets)); st["tgt_s"].update(float(r.targets))
+                    st["snap_f"].update(float(r.offense_pct)); st["snap_s"].update(float(r.offense_pct))
+                    st["tsh_f"].update(float(r.target_share)); st["tsh_s"].update(float(r.target_share))
+                    st["wopr"].update(float(r.wopr)); st["ay_sh"].update(float(r.air_yards_share))
+                    st["car_f"].update(float(r.carries)); st["car_s"].update(float(r.carries))
+                    st["ry_f"].update(float(r.rushing_yards)); st["ry_s"].update(float(r.rushing_yards))
+                    st["rcy_f"].update(float(r.receiving_yards)); st["rcy_s"].update(float(r.receiving_yards))
+                    st["rec_f"].update(float(r.receptions)); st["rec_s"].update(float(r.receptions))
+                    st["td_f"].update(float(r.anytime_td)); st["td_s"].update(float(r.anytime_td))
+                # Injury-exit-safe QB starter history (only update when QB played >=65% snaps or >=18 att)
+                if str(r.position) == "QB" and (float(r.offense_pct) >= 0.65 or float(r.attempts) >= 18.0):
+                    st["h_qpy"].append(float(r.passing_yards))
+                    st["h_qatt"].append(float(r.attempts))
+                    if len(st["h_qpy"]) > 32:
+                        del st["h_qpy"][:-32]; del st["h_qatt"][:-32]
+                # Skip non-starter backup cameos (<10 att) so 1-pass garbage-time appearances never drag down QB EWMAs
+                is_qb_start_or_vol = (str(r.position) != "QB") or (str(r.player_id) == str(r.team_qb_id)) or (float(r.attempts) >= 10.0)
+                if is_qb_start_or_vol and not is_wk18_rest_cameo:
+                    st["att_f"].update(float(r.attempts)); st["att_s"].update(float(r.attempts))
+                    st["py_f"].update(float(r.passing_yards)); st["py_s"].update(float(r.passing_yards))
+                    st["ptd_f"].update(float(r.passing_tds)); st["ptd_s"].update(float(r.passing_tds))
+
+                if pd.notna(r.rz_touch_share): st["rz_sh"].update(float(r.rz_touch_share))
+                if pd.notna(r.i10_touch_share): st["i10_sh"].update(float(r.i10_touch_share))
+                if pd.notna(r.gl_touch_share): st["gl_sh"].update(float(r.gl_touch_share))
+                if pd.notna(r.rz_targets): st["rz_tgt"].update(float(r.rz_targets))
+                if pd.notna(r.rz_carries): st["rz_car"].update(float(r.rz_carries))
+                if pd.notna(r.rz_pass_att): st["rz_pa"].update(float(r.rz_pass_att))
+                if pd.notna(r.rec_adot): st["adot"].update(float(r.rec_adot))
+                if pd.notna(r.deep_targets): st["deep_tgt"].update(float(r.deep_targets))
+                if pd.notna(r.qb_scrambles): st["scram"].update(float(r.qb_scrambles))
+                if pd.notna(r.designed_carries): st["dcar"].update(float(r.designed_carries))
+
+                if float(r.receptions) >= 1.0:
+                    st["yac_r"].update(float(np.clip(r.receiving_yards_after_catch / r.receptions, -2.0, 25.0)))
+                if float(r.targets) >= 1.0:
+                    st["catch_r"].update(float(np.clip(r.receptions / r.targets, 0.0, 1.0)))
+                    st["ypt"].update(float(np.clip(r.receiving_yards / r.targets, 0.0, 25.0)))
+                if float(r.carries) >= 2.0:
+                    st["ypc"].update(float(np.clip(r.rushing_yards / r.carries, -2.0, 14.0)))
+                if float(r.attempts) >= 5.0:
+                    st["ypa"].update(float(np.clip(r.passing_yards / r.attempts, 1.0, 15.0)))
+                    db = max(1.0, float(r.attempts + r.sacks_suffered + 0.5 * r.carries))
+                    ep_db = float(np.clip((r.passing_epa + r.rushing_epa) / db, -0.8, 0.8))
+                    st["pepa"].update(ep_db)
+                    st["cpoe"].update(float(np.clip(r.passing_cpoe, -25.0, 25.0)))
+                    if str(r.position) == "QB":
+                        qb_epa_st[pid].update(ep_db)
+
+                if pd.notna(r.ngs_sep): st["n_sep"].update(float(r.ngs_sep))
+                if pd.notna(r.ngs_yac_oe): st["n_yac"].update(float(r.ngs_yac_oe))
+                if pd.notna(r.ngs_ryoe): st["n_ryoe"].update(float(r.ngs_ryoe))
+                if pd.notna(r.ngs_ttt): st["n_ttt"].update(float(r.ngs_ttt))
+
+                gk = (str(r.game_id), str(r.opp_canon))
+                opp_p_g[gk] += float(r.passing_yards)
+                opp_ptd_g[gk] += float(r.passing_tds)
+                opp_ru_g[gk] += float(r.rushing_yards)
+                opp_rc_g[gk] += float(r.receiving_yards)
+                opp_td_g[gk] += float(r.rushing_tds + r.receiving_tds)
+                seen_tm_games.add((str(r.game_id), str(r.team_canon), int(r.season), str(r.team_qb_id)))
+
+            for (_, opp), v in opp_p_g.items(): opp_pass[opp].update(v)
+            for (_, opp), v in opp_ptd_g.items(): opp_ptd[opp].update(v)
+            for (_, opp), v in opp_ru_g.items(): opp_rush[opp].update(v)
+            for (_, opp), v in opp_rc_g.items(): opp_rec[opp].update(v)
+            for (_, opp), v in opp_td_g.items(): opp_td[opp].update(v)
+
+            for gid, tm_c, sea, tqb_id in seen_tm_games:
+                if tqb_id:
+                    tm_qb_cnt[(sea, tm_c)][tqb_id] += 1
+                if (gid, tm_c) in pbp_tm_map:
+                    pr_v, pl_v, rz_v, sk_v = pbp_tm_map[(gid, tm_c)]
+                    tm_proe[tm_c].update(pr_v)
+                    tm_plays[tm_c].update(pl_v)
+                    tm_rz_tr[tm_c].update(rz_v)
+                    opp_sack[tm_c].update(sk_v)
+
+            sc_l_day = sc_line_by_day.get(day_ord_f)
+            if sc_l_day is not None:
+                for sr in sc_l_day.itertuples(index=False):
+                    pid_s = str(sr.gsis_id) if pd.notna(sr.gsis_id) else ""
+                    if not pid_s:
+                        continue
+                    if sr.pos_u in _OL_POSITIONS and sr.offense_pct >= 0.20:
+                        tm_last_ol[str(sr.team_canon)][pid_s] = (day_ord_f, float(sr.offense_pct))
+                    if sr.pos_u in _F7_POSITIONS and sr.defense_pct >= 0.20:
+                        tm_last_f7[str(sr.team_canon)][pid_s] = (day_ord_f, float(sr.defense_pct))
+        return slice_rows
+
+    # Optional completed-season boundary checkpoint: caches (< live_season) rows + end-of-season
+    # recursive EWMA state so new-week Tuesday rebuilds replay ONLY live_season (~11% of rows, bit-exact!)
+    feat_df: pd.DataFrame | None = None
+    if checkpoint_cache_dir is not None and not df.empty:
+        live_season = int(df["season"].max())
+        df_hist = df[df["season"] < live_season]
+        df_live = df[df["season"] >= live_season]
+        if (
+            not df_hist.empty
+            and not df_live.empty
+            and float(df_hist["gameday_ord"].max()) < float(df_live["gameday_ord"].min())
+        ):
+            import copy as _copy
+            from .feature_cache import (
+                compute_source_fingerprint,
+                dataframe_content_hash,
+                gridiron_source_paths,
+                load_or_build_checkpoint,
             )
-            rec["passing_yards"] = float(r.passing_yards)
-            rec["passing_tds"] = float(r.passing_tds)
-            rec["rushing_yards"] = float(r.rushing_yards)
-            rec["receiving_yards"] = float(r.receiving_yards)
-            rec["receptions"] = float(r.receptions)
-            rec["anytime_td"] = float(r.anytime_td)
-            # Clean full-game training indicator for QB passing_yards & actual carries target for RB decomposition
-            # (NEVER used as features or eval filters!)
-            rec["_act_full_qb_game"] = 1.0 if (float(r.offense_pct) >= 0.70 or float(r.attempts) >= 18.0) else 0.0
-            rec["_act_carries"] = float(r.carries)
-            out_rows.append(rec)
 
-        opp_p_g: dict[tuple[str, str], float] = defaultdict(float)
-        opp_ptd_g: dict[tuple[str, str], float] = defaultdict(float)
-        opp_ru_g: dict[tuple[str, str], float] = defaultdict(float)
-        opp_rc_g: dict[tuple[str, str], float] = defaultdict(float)
-        opp_td_g: dict[tuple[str, str], float] = defaultdict(float)
-        tm_rb_car_g: dict[tuple[str, str], float] = defaultdict(float)
-        seen_tm_games: set[tuple[str, str, int, str]] = set()
-
-        for r in day_grp.itertuples(index=False):
-            if str(r.position) == "RB":
-                tm_rb_car_g[(str(r.game_id), str(r.team_canon))] += float(r.carries)
-
-        for (_, tm_c), tot_c in tm_rb_car_g.items():
-            if tot_c >= 4.0:
-                tm_rb_car_hist[tm_c].append(tot_c)
-                if len(tm_rb_car_hist[tm_c]) > 16:
-                    del tm_rb_car_hist[tm_c][:-16]
-
-        for r in day_grp.itertuples(index=False):
-            pid = str(r.player_id)
-            st = p_state.get(pid)
-            if st is None:
-                st = _new_player_state()
-                p_state[pid] = st
-            st["n"] += 1
-            st["last_ord"] = day_ord_f
-            tm_c = str(r.team_canon)
-            st["last_team"] = tm_c
-            st["last_pos"] = str(r.position)
-            st["last_name"] = str(getattr(r, "player_display_name", getattr(r, "player_name", pid)))
-            tot_rb_c = tm_rb_car_g.get((str(r.game_id), tm_c), 0.0)
-            csh_v = float(np.clip(float(r.carries) / max(1.0, tot_rb_c), 0.0, 1.0)) if (str(r.position) == "RB" and tot_rb_c >= 4.0) else 0.0
-            # Skip Week 18 clinched-starter rest cameos (<35% snaps despite >=55% slow snap share)
-            # so 1-drive regular-season finales never corrupt playoff fast-role & EWMA histories
-            is_wk18_rest_cameo = (int(r.week) == 18 and st["snap_s"].get(0.40, pk_s) >= 0.55 and float(r.offense_pct) < 0.35)
-            prev_sn_4 = float(np.mean(st["h_sn"][-4:])) if st["h_sn"] else 0.0
-            is_rb_inj_exit = (
-                str(r.position) == "RB"
-                and prev_sn_4 >= 0.45
-                and float(r.offense_pct) < 0.22
-                and float(r.carries) <= 5.0
+            hist_gids = set(df_hist["game_id"].astype(str))
+            hist_out_n = sum(len(v) for (s_k, _, _), v in out_by_swt.items() if s_k < live_season)
+            hist_sinj_n = sum(1 for (s_k, _, _) in self_inj if s_k < live_season)
+            hist_pbp_n = sum(1 for (gid_k, _) in pbp_tm_map if gid_k in hist_gids)
+            hist_scl_n = sum(len(v) for d_k, v in sc_line_by_day.items() if d_k <= float(df_hist["gameday_ord"].max()))
+            ckpt_fp = compute_source_fingerprint(
+                gridiron_source_paths("player_props.py", "weather.py", "distributions.py"),
+                extra_keys={
+                    "kind": "prop_season_ckpt_v1",
+                    "live_season": live_season,
+                    "cfg": cfg,
+                    "df_hist_hash": dataframe_content_hash(df_hist),
+                    "hist_out_n": hist_out_n,
+                    "hist_sinj_n": hist_sinj_n,
+                    "hist_pbp_n": hist_pbp_n,
+                    "hist_scl_n": hist_scl_n,
+                    "n_xr_off": len(xr_rush_off_by_pid),
+                    "n_xr_def": len(xr_rush_def_by_pid),
+                    "n_rb_dc": sum(1 for (gid_k, _) in rb_dc if gid_k in hist_gids),
+                    "n_pos_dc": sum(1 for (gid_k, _, _) in pos_dc if gid_k in hist_gids),
+                    "n_bio": len(bio_birth) + len(bio_draft),
+                },
             )
-            if not is_wk18_rest_cameo:
-                st["h_car"].append(float(r.carries))
-                st["h_ry"].append(float(r.rushing_yards))
-                st["h_sn"].append(float(r.offense_pct))
-                st["h_csh"].append(csh_v)
-                st["h_tm"].append(tm_c)
-                if not is_rb_inj_exit:
-                    st["hc_car"].append(float(r.carries))
-                    st["hc_ry"].append(float(r.rushing_yards))
-                    st["hc_csh"].append(csh_v)
-                    st["hc_tm"].append(tm_c)
-                    if len(st["hc_car"]) > 12:
-                        del st["hc_car"][:-12]; del st["hc_ry"][:-12]; del st["hc_csh"][:-12]; del st["hc_tm"][:-12]
-                st["h_tgt"].append(float(r.targets))
-                st["h_rcy"].append(float(r.receiving_yards))
-                st["h_rec"].append(float(r.receptions))
-                if len(st["h_car"]) > 12:
-                    del st["h_car"][:-12]; del st["h_ry"][:-12]; del st["h_sn"][:-12]; del st["h_csh"][:-12]; del st["h_tm"][:-12]
-                    del st["h_tgt"][:-12]; del st["h_rcy"][:-12]; del st["h_rec"][:-12]
-                st["tgt_f"].update(float(r.targets)); st["tgt_s"].update(float(r.targets))
-                st["snap_f"].update(float(r.offense_pct)); st["snap_s"].update(float(r.offense_pct))
-                st["tsh_f"].update(float(r.target_share)); st["tsh_s"].update(float(r.target_share))
-                st["wopr"].update(float(r.wopr)); st["ay_sh"].update(float(r.air_yards_share))
-                st["car_f"].update(float(r.carries)); st["car_s"].update(float(r.carries))
-                st["ry_f"].update(float(r.rushing_yards)); st["ry_s"].update(float(r.rushing_yards))
-                st["rcy_f"].update(float(r.receiving_yards)); st["rcy_s"].update(float(r.receiving_yards))
-                st["rec_f"].update(float(r.receptions)); st["rec_s"].update(float(r.receptions))
-                st["td_f"].update(float(r.anytime_td)); st["td_s"].update(float(r.anytime_td))
-            # Injury-exit-safe QB starter history (only update when QB played >=65% snaps or >=18 att)
-            if str(r.position) == "QB" and (float(r.offense_pct) >= 0.65 or float(r.attempts) >= 18.0):
-                st["h_qpy"].append(float(r.passing_yards))
-                st["h_qatt"].append(float(r.attempts))
-                if len(st["h_qpy"]) > 32:
-                    del st["h_qpy"][:-32]; del st["h_qatt"][:-32]
-            # Skip non-starter backup cameos (<10 att) so 1-pass garbage-time appearances never drag down QB EWMAs
-            is_qb_start_or_vol = (str(r.position) != "QB") or (str(r.player_id) == str(r.team_qb_id)) or (float(r.attempts) >= 10.0)
-            if is_qb_start_or_vol and not is_wk18_rest_cameo:
-                st["att_f"].update(float(r.attempts)); st["att_s"].update(float(r.attempts))
-                st["py_f"].update(float(r.passing_yards)); st["py_s"].update(float(r.passing_yards))
-                st["ptd_f"].update(float(r.passing_tds)); st["ptd_s"].update(float(r.passing_tds))
 
-            if pd.notna(r.rz_touch_share): st["rz_sh"].update(float(r.rz_touch_share))
-            if pd.notna(r.i10_touch_share): st["i10_sh"].update(float(r.i10_touch_share))
-            if pd.notna(r.gl_touch_share): st["gl_sh"].update(float(r.gl_touch_share))
-            if pd.notna(r.rz_targets): st["rz_tgt"].update(float(r.rz_targets))
-            if pd.notna(r.rz_carries): st["rz_car"].update(float(r.rz_carries))
-            if pd.notna(r.rz_pass_att): st["rz_pa"].update(float(r.rz_pass_att))
-            if pd.notna(r.rec_adot): st["adot"].update(float(r.rec_adot))
-            if pd.notna(r.deep_targets): st["deep_tgt"].update(float(r.deep_targets))
-            if pd.notna(r.qb_scrambles): st["scram"].update(float(r.qb_scrambles))
-            if pd.notna(r.designed_carries): st["dcar"].update(float(r.designed_carries))
+            def _build_prop_hist_ckpt() -> tuple[pd.DataFrame, dict[str, Any]]:
+                h_rows = _run_prop_days(df_hist)
+                st_snap = {
+                    "p_state": p_state,
+                    "opp_pass": opp_pass, "opp_ptd": opp_ptd, "opp_rush": opp_rush,
+                    "opp_rec": opp_rec, "opp_td": opp_td,
+                    "tm_proe": tm_proe, "tm_plays": tm_plays, "tm_rz_tr": tm_rz_tr,
+                    "opp_sack": opp_sack, "qb_epa_st": qb_epa_st,
+                    "tm_qb_cnt": tm_qb_cnt, "tm_rb_car_hist": tm_rb_car_hist,
+                    "tm_last_ol": tm_last_ol, "tm_last_f7": tm_last_f7,
+                }
+                return pd.DataFrame(h_rows), st_snap
 
-            if float(r.receptions) >= 1.0:
-                st["yac_r"].update(float(np.clip(r.receiving_yards_after_catch / r.receptions, -2.0, 25.0)))
-            if float(r.targets) >= 1.0:
-                st["catch_r"].update(float(np.clip(r.receptions / r.targets, 0.0, 1.0)))
-                st["ypt"].update(float(np.clip(r.receiving_yards / r.targets, 0.0, 25.0)))
-            if float(r.carries) >= 2.0:
-                st["ypc"].update(float(np.clip(r.rushing_yards / r.carries, -2.0, 14.0)))
-            if float(r.attempts) >= 5.0:
-                st["ypa"].update(float(np.clip(r.passing_yards / r.attempts, 1.0, 15.0)))
-                db = max(1.0, float(r.attempts + r.sacks_suffered + 0.5 * r.carries))
-                ep_db = float(np.clip((r.passing_epa + r.rushing_epa) / db, -0.8, 0.8))
-                st["pepa"].update(ep_db)
-                st["cpoe"].update(float(np.clip(r.passing_cpoe, -25.0, 25.0)))
-                if str(r.position) == "QB":
-                    qb_epa_st[pid].update(ep_db)
+            hist_df, hist_state, ckpt_hit = load_or_build_checkpoint(
+                f"prop_hist_pre_{live_season}",
+                ckpt_fp,
+                _build_prop_hist_ckpt,
+                cache_dir=checkpoint_cache_dir,
+            )
+            if ckpt_hit:
+                st_c = _copy.deepcopy(hist_state)
+                p_state.clear(); p_state.update(st_c["p_state"])
+                opp_pass.clear(); opp_pass.update(st_c["opp_pass"])
+                opp_ptd.clear(); opp_ptd.update(st_c["opp_ptd"])
+                opp_rush.clear(); opp_rush.update(st_c["opp_rush"])
+                opp_rec.clear(); opp_rec.update(st_c["opp_rec"])
+                opp_td.clear(); opp_td.update(st_c["opp_td"])
+                tm_proe.clear(); tm_proe.update(st_c["tm_proe"])
+                tm_plays.clear(); tm_plays.update(st_c["tm_plays"])
+                tm_rz_tr.clear(); tm_rz_tr.update(st_c["tm_rz_tr"])
+                opp_sack.clear(); opp_sack.update(st_c["opp_sack"])
+                qb_epa_st.clear(); qb_epa_st.update(st_c["qb_epa_st"])
+                tm_qb_cnt.clear(); tm_qb_cnt.update(st_c["tm_qb_cnt"])
+                tm_rb_car_hist.clear(); tm_rb_car_hist.update(st_c["tm_rb_car_hist"])
+                tm_last_ol.clear(); tm_last_ol.update(st_c["tm_last_ol"])
+                tm_last_f7.clear(); tm_last_f7.update(st_c["tm_last_f7"])
+            live_rows = _run_prop_days(df_live)
+            feat_df = pd.concat([hist_df, pd.DataFrame(live_rows)], ignore_index=True)
 
-            if pd.notna(r.ngs_sep): st["n_sep"].update(float(r.ngs_sep))
-            if pd.notna(r.ngs_yac_oe): st["n_yac"].update(float(r.ngs_yac_oe))
-            if pd.notna(r.ngs_ryoe): st["n_ryoe"].update(float(r.ngs_ryoe))
-            if pd.notna(r.ngs_ttt): st["n_ttt"].update(float(r.ngs_ttt))
-
-            gk = (str(r.game_id), str(r.opp_canon))
-            opp_p_g[gk] += float(r.passing_yards)
-            opp_ptd_g[gk] += float(r.passing_tds)
-            opp_ru_g[gk] += float(r.rushing_yards)
-            opp_rc_g[gk] += float(r.receiving_yards)
-            opp_td_g[gk] += float(r.rushing_tds + r.receiving_tds)
-            seen_tm_games.add((str(r.game_id), str(r.team_canon), int(r.season), str(r.team_qb_id)))
-
-        for (_, opp), v in opp_p_g.items(): opp_pass[opp].update(v)
-        for (_, opp), v in opp_ptd_g.items(): opp_ptd[opp].update(v)
-        for (_, opp), v in opp_ru_g.items(): opp_rush[opp].update(v)
-        for (_, opp), v in opp_rc_g.items(): opp_rec[opp].update(v)
-        for (_, opp), v in opp_td_g.items(): opp_td[opp].update(v)
-
-        for gid, tm_c, sea, tqb_id in seen_tm_games:
-            if tqb_id:
-                tm_qb_cnt[(sea, tm_c)][tqb_id] += 1
-            if (gid, tm_c) in pbp_tm_map:
-                pr_v, pl_v, rz_v, sk_v = pbp_tm_map[(gid, tm_c)]
-                tm_proe[tm_c].update(pr_v)
-                tm_plays[tm_c].update(pl_v)
-                tm_rz_tr[tm_c].update(rz_v)
-                opp_sack[tm_c].update(sk_v)
-
-        sc_l_day = sc_line_by_day.get(day_ord_f)
-        if sc_l_day is not None:
-            for sr in sc_l_day.itertuples(index=False):
-                pid_s = str(sr.gsis_id) if pd.notna(sr.gsis_id) else ""
-                if not pid_s:
-                    continue
-                if sr.pos_u in _OL_POSITIONS and sr.offense_pct >= 0.20:
-                    tm_last_ol[str(sr.team_canon)][pid_s] = (day_ord_f, float(sr.offense_pct))
-                if sr.pos_u in _F7_POSITIONS and sr.defense_pct >= 0.20:
-                    tm_last_f7[str(sr.team_canon)][pid_s] = (day_ord_f, float(sr.defense_pct))
-
-    feat_df = pd.DataFrame(out_rows)
+    if feat_df is None:
+        feat_df = pd.DataFrame(_run_prop_days(df))
     if not return_state:
         return feat_df
     state = {
