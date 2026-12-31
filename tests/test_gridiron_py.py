@@ -695,6 +695,12 @@ def test_live_espn_injury_injection_and_backup_qb_swap() -> None:
     assert float(mdf_healthy.iloc[-1]["backup_qb_diff"]) == 0.0
     assert float(mdf_out.iloc[-1]["backup_qb_diff"]) == -1.0
 
+    # Match v8 calendar-time QB decay: a QB inactive for 5 years decays strongly back toward cold-start prior
+    from gridiron_py.match_model import _ewma_fast
+    recent_q = _ewma_fast([(1000.0, 0.25)] * 10, 10.0, -0.09, 4.0, cur_day=1007.0, hl_days=540.0)
+    stale_q = _ewma_fast([(1000.0, 0.25)] * 10, 10.0, -0.09, 4.0, cur_day=1000.0 + 1825.0, hl_days=540.0)
+    assert recent_q > stale_q + 0.12
+
 
 def test_shadow_clv_alt_line_side_inference() -> None:
     import importlib.util

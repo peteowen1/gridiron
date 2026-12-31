@@ -246,12 +246,28 @@ class NFLMatchModel:
         return out
 
 
-def _ewma_fast(vals: list[float], hl: float, prior: float, k: float) -> float:
+def _ewma_fast(
+    vals: list[float] | list[tuple[float, float]],
+    hl: float,
+    prior: float,
+    k: float,
+    *,
+    cur_day: float | None = None,
+    hl_days: float = 0.0,
+) -> float:
     if not vals:
         return prior
     n = min(len(vals), 48)
-    arr = np.asarray(vals[-n:], dtype=np.float64)
+    tail = vals[-n:]
+    if isinstance(tail[0], tuple):
+        days = np.asarray([t[0] for t in tail], dtype=np.float64)
+        arr = np.asarray([t[1] for t in tail], dtype=np.float64)
+    else:
+        days = None
+        arr = np.asarray(tail, dtype=np.float64)
     w = np.power(0.5, np.arange(n - 1, -1, -1, dtype=np.float64) / hl)
+    if days is not None and cur_day is not None and hl_days > 0.0:
+        w = w * np.power(0.5, np.maximum(0.0, float(cur_day) - days) / hl_days)
     return float((np.sum(w * arr) + k * prior) / (np.sum(w) + k))
 
 
@@ -339,8 +355,9 @@ def build_nfl_match_features(
     g["under_dec"] = american_to_decimal(g["under_odds"].to_numpy(dtype=np.float64)) if "under_odds" in g.columns else np.full(len(g), np.nan)
     g["gameday_ord"] = (g["gameday_dt"] - pd.Timestamp("2000-01-01")).dt.days.to_numpy(dtype=np.float64)
 
-    qb_epa_hist: dict[str, list[float]] = defaultdict(list)
+    qb_epa_hist: dict[str, list[tuple[float, float]]] = defaultdict(list)
     tm_qb_counts: dict[tuple[int, str], Counter] = defaultdict(Counter)
+    tm_qb_recent: dict[tuple[int, str], list[str]] = defaultdict(list)
     tm_wins: dict[tuple[int, str], float] = defaultdict(float)
     tm_games: dict[tuple[int, str], int] = defaultdict(int)
 
@@ -490,17 +507,25 @@ def build_nfl_match_features(
                 else:
                     ped_adj = 0.0
                 q_prior = cfg.qb_cold_prior_epa + ped_adj
-                ef = _ewma_fast(qb_epa_hist[qid], 10.0, q_prior, 4.0) if qid else cfg.qb_cold_prior_epa
-                es = _ewma_fast(qb_epa_hist[qid], 36.0, q_prior, 6.0) if qid else cfg.qb_cold_prior_epa
+                ef = _ewma_fast(qb_epa_hist[qid], 10.0, q_prior, 4.0, cur_day=day_ord_f, hl_days=540.0) if qid else cfg.qb_cold_prior_epa
+                es = _ewma_fast(qb_epa_hist[qid], 36.0, q_prior, 6.0, cur_day=day_ord_f, hl_days=540.0) if qid else cfg.qb_cold_prior_epa
                 eb = 0.45 * ef + 0.55 * es
                 is_bk = 0.0
                 q_drop = 0.0
                 if cnt:
                     prim_id, prim_n = cnt.most_common(1)[0]
                     if prim_n >= 3 and qid and qid != prim_id:
-                        is_bk = 1.0
-                        pe = 0.45 * _ewma_fast(qb_epa_hist[prim_id], 10.0, 0.0, 4.0) + 0.55 * _ewma_fast(qb_epa_hist[prim_id], 36.0, 0.0, 6.0)
+                        pe = (
+                            0.45 * _ewma_fast(qb_epa_hist[prim_id], 10.0, 0.0, 4.0, cur_day=day_ord_f, hl_days=540.0)
+                            + 0.55 * _ewma_fast(qb_epa_hist[prim_id], 36.0, 0.0, 6.0, cur_day=day_ord_f, hl_days=540.0)
+                        )
                         q_drop = eb - pe
+                        rec3 = tm_qb_recent[(sea, tm_c)][-3:]
+                        recent_starts = sum(1 for qx in rec3 if qx == qid)
+                        # Flag backup shock only when QB has <2 recent starts AND drops below primary (or no stats yet)
+                        no_hist = (not qb_epa_hist[prim_id]) and (not qb_epa_hist[qid])
+                        if recent_starts < 2 and (q_drop < -0.01 or no_hist):
+                            is_bk = 1.0
                 return eb, is_bk, q_drop, n_q, qid
 
             h_qepa, h_bk, h_qdrop, h_qn, hqb_eff = _qb_info(ht, hqb)
@@ -574,14 +599,16 @@ def build_nfl_match_features(
             h_g, a_g = tm_games[(sea, ht)], tm_games[(sea, at)]
             h_wp = tm_wins[(sea, ht)] / max(1, h_g)
             a_wp = tm_wins[(sea, at)] / max(1, a_g)
-            h_rest_wk18 = 1.0 if (wk == 18 and h_g >= 14 and (h_wp >= 0.72 or h_bk > 0.5)) else 0.0
-            a_rest_wk18 = 1.0 if (wk == 18 and a_g >= 14 and (a_wp >= 0.72 or a_bk > 0.5)) else 0.0
+            # Match v8: only flag clinched/high-seed teams (wp >= 0.68) as resting starters in Week 18
+            # (never flag a 9-7 playoff contender playing an injured starter's backup as resting!)
+            h_rest_wk18 = (1.5 if h_bk > 0.5 else 0.5) if (wk == 18 and h_g >= 14 and h_wp >= 0.68) else 0.0
+            a_rest_wk18 = (1.5 if a_bk > 0.5 else 0.5) if (wk == 18 and a_g >= 14 and a_wp >= 0.68) else 0.0
             if 14 <= wk <= 17 and h_g >= 8 and a_g >= 8:
                 h_stk = 1.0 if 0.38 <= h_wp <= 0.78 else (-0.5 if h_wp < 0.32 else 0.2)
                 a_stk = 1.0 if 0.38 <= a_wp <= 0.78 else (-0.5 if a_wp < 0.32 else 0.2)
             elif wk == 18 and h_g >= 14 and a_g >= 14:
-                h_stk = 1.0 if (0.45 <= h_wp <= 0.68 and h_bk < 0.5) else (-0.8 if h_rest_wk18 > 0.5 else -0.3)
-                a_stk = 1.0 if (0.45 <= a_wp <= 0.68 and a_bk < 0.5) else (-0.8 if a_rest_wk18 > 0.5 else -0.3)
+                h_stk = 1.0 if (0.45 <= h_wp <= 0.67) else (-1.0 if h_rest_wk18 >= 1.0 else -0.3)
+                a_stk = 1.0 if (0.45 <= a_wp <= 0.67) else (-1.0 if a_rest_wk18 >= 1.0 else -0.3)
             else:
                 h_stk = a_stk = 0.0
 
@@ -695,8 +722,9 @@ def build_nfl_match_features(
                 qid = str(qraw) if pd.notna(qraw) and str(qraw) else ""
                 if qid:
                     tm_qb_counts[(sea, tm_c)][qid] += 1
+                    tm_qb_recent[(sea, tm_c)].append(qid)
                     if (gid, qid) in qb_stats:
-                        qb_epa_hist[qid].append(qb_stats[(gid, qid)])
+                        qb_epa_hist[qid].append((day_ord_f, qb_stats[(gid, qid)]))
 
         # Update causal active-roster snap tracker ONLY AFTER gameday completes!
         sc_day = sc_by_day.get(day_ord_f)
