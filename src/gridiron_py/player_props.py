@@ -46,12 +46,12 @@ from .evaluation import binary_logloss, calibration_diagnostics, negbin_crps, no
 from .weather import is_stadium_enclosed
 
 PROP_SPECS: dict[str, dict[str, Any]] = {
-    "passing_yards": {"positions": ("QB",), "min_prev_games": 2, "kind": "continuous", "dist": "normal", "floor_sd": 25.0},
-    "passing_tds": {"positions": ("QB",), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.5},
-    "rushing_yards": {"positions": ("RB", "QB"), "min_prev_games": 2, "kind": "continuous", "dist": "weibull", "floor_sd": 8.0},
-    "receiving_yards": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "continuous", "dist": "gamma", "floor_sd": 8.0},
-    "receptions": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.6},
-    "anytime_td": {"positions": ("RB", "WR", "TE", "QB"), "min_prev_games": 2, "kind": "binary", "dist": "bernoulli", "floor_sd": 0.0},
+    "passing_yards": {"positions": ("QB",), "min_prev_games": 2, "kind": "continuous", "dist": "normal", "floor_sd": 25.0, "sd_mult": 1.0},
+    "passing_tds": {"positions": ("QB",), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.5, "sd_mult": 1.0},
+    "rushing_yards": {"positions": ("RB", "QB"), "min_prev_games": 2, "kind": "continuous", "dist": "normal_gamma", "floor_sd": 8.0, "sd_mult": 1.12},
+    "receiving_yards": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "continuous", "dist": "normal_gamma", "floor_sd": 8.0, "sd_mult": 1.12},
+    "receptions": {"positions": ("WR", "TE", "RB"), "min_prev_games": 2, "kind": "count", "dist": "negbin", "floor_sd": 0.6, "sd_mult": 1.0},
+    "anytime_td": {"positions": ("RB", "WR", "TE", "QB"), "min_prev_games": 2, "kind": "binary", "dist": "bernoulli", "floor_sd": 0.0, "sd_mult": 1.0},
 }
 
 # Clean 38-feature QB-only feature set for passing_yards (removes 40+ WR/RB noise cols & wind triple-counting)
@@ -202,8 +202,8 @@ PASS_TDS_COLS: tuple[str, ...] = (
     "self_questionable", "self_limited", "self_dnp",
 )
 
-# Clean scoped Red-Zone / Goal-Line / Role feature set for anytime_td (v2.4)
-ANYTIME_TD_COLS: tuple[str, ...] = (
+# Clean scoped Red-Zone / Goal-Line / Role feature set for RB/WR/TE anytime_td (v2.8 preserved)
+ANYTIME_TD_SKILL_COLS: tuple[str, ...] = (
     "anytime_td_fast", "anytime_td_slow",
     "td_ewma_fast", "td_ewma_slow",
     "rz_touch_share_ewma", "i10_touch_share_ewma", "gl_touch_share_ewma",
@@ -223,6 +223,32 @@ ANYTIME_TD_COLS: tuple[str, ...] = (
     "player_age", "draft_pedigree", "n_prev_log",
     "self_questionable", "self_limited", "self_dnp",
     "pos_is_rb", "pos_is_wr", "pos_is_te", "pos_is_qb",
+)
+
+# Dedicated QB Rushing-TD feature set strictly excluding snap_ewma_* / snap_last* (eliminates -45.6 bps
+# pocket-QB snap=1.0 confound while preserving v2.8's 3-family ensemble on RB/WR/TE!)
+QB_ANYTIME_TD_COLS: tuple[str, ...] = (
+    "anytime_td_fast",
+    "anytime_td_slow",
+    "rushing_yards_fast",
+    "rushing_yards_slow",
+    "car_last2",
+    "car_last3",
+    "rz_carries_ewma",
+    "qb_scrambles_ewma",
+    "script_total",
+    "script_team_spread",
+    "opp_td_allow",
+    "is_home",
+    "is_dome",
+)
+
+# Superset matrix columns for anytime_td (main skill ensemble slices ANYTIME_TD_SKILL_COLS; QB head slices QB_ANYTIME_TD_COLS)
+ANYTIME_TD_COLS: tuple[str, ...] = (
+    *ANYTIME_TD_SKILL_COLS,
+    "rushing_yards_slow",
+    "car_last3",
+    "qb_scrambles_ewma",
 )
 
 DEFAULT_SIGMA_EXTRA_COLS: tuple[str, ...] = ("snap_ewma_fast", "outdoor_wind", "script_total")
@@ -418,6 +444,7 @@ class NFLPropConfig:
     w_lgb: float = 0.35
     w_cb: float = 0.30
     use_oof_nnls: bool = True        # Fit scale-invariant OOF simplex weights per prop (excl. passing_tds)
+    yardage_sd_mult: float = 1.12    # OOS SD multiplier on normal_gamma rushing/receiving yardage lines (p_zero=0)
     script_source: str = "model"     # "model" (market_free=True), "none" (market_free=True), "market" (market_free=False)
 
 
@@ -527,6 +554,15 @@ class PropHead:
     sigma_extra_cols: tuple[str, ...] = DEFAULT_SIGMA_EXTRA_COLS
     pz_intercept: float | None = None
     pz_slope: float | None = None
+    sd_mult: float = 1.0
+    main_feat_idx: tuple[int, ...] = ()
+    # Dedicated QB rushing-TD head on anytime_td (excludes snap_ewma_* features)
+    qb_td_idx: tuple[int, ...] = ()
+    qb_td_coef: np.ndarray | None = None
+    qb_td_intercept: float = 0.0
+    qb_td_mu: np.ndarray | None = None
+    qb_td_sd: np.ndarray | None = None
+    qb_td_lgb: Any = None
     # Optional E[Carries] x E[YPC] decomposition head (blended on rushing_yards for RBs)
     decomp_w: float = 0.0
     decomp_car_coef: np.ndarray | None = None
@@ -542,33 +578,55 @@ class PropHead:
     decomp_ypc_sd: np.ndarray | None = None
 
     def predict(self, X: np.ndarray) -> np.ndarray:
-        Xs = np.nan_to_num((X - self.feat_mu) / self.feat_sd, nan=0.0)
+        X_main = X[:, list(self.main_feat_idx)] if self.main_feat_idx else X
+        Xs = np.nan_to_num((X_main - self.feat_mu) / self.feat_sd, nan=0.0)
         z = self.intercept + Xs @ self.coef
         if self.kind == "binary":
             p_lin = 1.0 / (1.0 + np.exp(-np.clip(z, -20.0, 20.0)))
             total_w = self.w_lin
             acc = self.w_lin * p_lin
             if self.lgbm_model is not None and self.w_lgb > 0.0:
-                acc = acc + self.w_lgb * self.lgbm_model.predict_proba(X)[:, 1]
+                acc = acc + self.w_lgb * self.lgbm_model.predict_proba(X_main)[:, 1]
                 total_w += self.w_lgb
             if self.catboost_model is not None and self.w_cb > 0.0:
-                acc = acc + self.w_cb * self.catboost_model.predict_proba(X)[:, 1]
+                acc = acc + self.w_cb * self.catboost_model.predict_proba(X_main)[:, 1]
                 total_w += self.w_cb
             p_raw = acc / max(1e-9, total_w)
-            return self.calibrator.predict(p_raw)
+            out_p = self.calibrator.predict(p_raw)
+            if (
+                self.qb_td_coef is not None
+                and self.qb_td_mu is not None
+                and self.qb_td_sd is not None
+                and self.qb_td_idx
+                and "pos_is_qb" in self.feature_cols
+            ):
+                qb_pos_idx = self.feature_cols.index("pos_is_qb")
+                is_qb = X[:, qb_pos_idx] > 0.5
+                if np.any(is_qb):
+                    X_qb = np.nan_to_num(X[is_qb][:, list(self.qb_td_idx)], nan=0.0)
+                    X_qbs = np.clip((X_qb - self.qb_td_mu) / self.qb_td_sd, -5.0, 5.0)
+                    p_qb_lin = 1.0 / (1.0 + np.exp(-np.clip(self.qb_td_intercept + X_qbs @ self.qb_td_coef, -20.0, 20.0)))
+                    if self.qb_td_lgb is not None:
+                        p_qb_lgb = self.qb_td_lgb.predict_proba(X_qb)[:, 1]
+                        p_qb = 0.50 * p_qb_lin + 0.50 * p_qb_lgb
+                    else:
+                        p_qb = p_qb_lin
+                    out_p = out_p.copy()
+                    out_p[is_qb] = np.clip(p_qb, 0.005, 0.95)
+            return out_p
 
         mu_lin = np.maximum(0.0, z)
         total_w = self.w_lin
         acc = self.w_lin * mu_lin
         if self.lgbm_model is not None and self.w_lgb > 0.0:
-            acc = acc + self.w_lgb * np.maximum(0.0, self.lgbm_model.predict(X))
+            acc = acc + self.w_lgb * np.maximum(0.0, self.lgbm_model.predict(X_main))
             total_w += self.w_lgb
         if self.catboost_model is not None and self.w_cb > 0.0:
-            acc = acc + self.w_cb * np.maximum(0.0, self.catboost_model.predict(X))
+            acc = acc + self.w_cb * np.maximum(0.0, self.catboost_model.predict(X_main))
             total_w += self.w_cb
         out = np.maximum(0.0, acc / max(1e-9, total_w))
 
-        # Optional E[Carries] x E[YPC] physical decomposition blend (e.g., 50% on rushing_yards)
+        # Optional E[Carries] x E[YPC] physical decomposition blend (e.g., 25% on rushing_yards)
         if (
             self.decomp_w > 0.0
             and self.decomp_car_coef is not None
@@ -579,15 +637,15 @@ class PropHead:
             and self.decomp_ypc_sd is not None
             and self.decomp_ypc_idx
         ):
-            Xcs = np.nan_to_num((X - self.decomp_car_mu) / self.decomp_car_sd, nan=0.0)
+            Xcs = np.nan_to_num((X_main - self.decomp_car_mu) / self.decomp_car_sd, nan=0.0)
             pc_l = np.maximum(0.0, self.decomp_car_intercept + Xcs @ self.decomp_car_coef)
             c_acc = 0.50 * pc_l
             c_tw = 0.50
             if self.decomp_car_lgb is not None:
-                c_acc = c_acc + 0.25 * np.maximum(0.0, self.decomp_car_lgb.predict(X))
+                c_acc = c_acc + 0.25 * np.maximum(0.0, self.decomp_car_lgb.predict(X_main))
                 c_tw += 0.25
             if self.decomp_car_cb is not None:
-                c_acc = c_acc + 0.25 * np.maximum(0.0, self.decomp_car_cb.predict(X))
+                c_acc = c_acc + 0.25 * np.maximum(0.0, self.decomp_car_cb.predict(X_main))
                 c_tw += 0.25
             e_car = np.maximum(0.0, c_acc / max(1e-9, c_tw))
             Xy = X[:, list(self.decomp_ypc_idx)]
@@ -604,10 +662,19 @@ class PropHead:
                 out[is_qb] = np.maximum(0.0, 0.35 * X[is_qb, 0] + 0.65 * X[is_qb, 1])
         return out
 
-    def predict_sigma(self, mu: np.ndarray, n_prev: np.ndarray, extra: np.ndarray | None = None) -> np.ndarray:
+    def predict_sigma(
+        self,
+        mu: np.ndarray,
+        n_prev: np.ndarray,
+        extra: np.ndarray | None = None,
+        *,
+        apply_sd_mult: bool = True,
+    ) -> np.ndarray:
         if self.sigma_model is not None:
-            return self.sigma_model.predict(mu, n_prev, extra)
-        return np.full(len(mu), self.resid_sd, dtype=np.float64)
+            sig = self.sigma_model.predict(mu, n_prev, extra)
+        else:
+            sig = np.full(len(mu), self.resid_sd, dtype=np.float64)
+        return sig * self.sd_mult if apply_sd_mult else sig
 
     def compute_p_zero(self, mu: float | np.ndarray) -> np.ndarray:
         if self.dist not in ("gamma", "weibull"):
@@ -2563,16 +2630,83 @@ def fit_nfl_player_prop_models(
         cb_depth = 4 if is_py else 5
         cb_l2 = 18.0 if is_py else 12.0
 
-        X = _prop_feature_matrix(sub, prop)
+        fcols_prop = _prop_feature_cols(prop)
+        main_feat_idx = (
+            tuple(fcols_prop.index(c) for c in ANYTIME_TD_SKILL_COLS)
+            if prop == "anytime_td"
+            else ()
+        )
+        X_full = _prop_feature_matrix(sub, prop)
+        X = X_full[:, list(main_feat_idx)] if main_feat_idx else X_full
         y = sub[prop].to_numpy(dtype=np.float64)
         kind = spec["kind"]
         dist = spec["dist"]
+        sd_mult_use = float(cfg.yardage_sd_mult if dist == "normal_gamma" else spec.get("sd_mult", 1.0))
 
         if kind == "binary":
             w, b, fmu, fsd = _fit_logit_core(X, y, l2=cfg.logit_l2)
             rsd = 0.0
         else:
             w, b, fmu, fsd, rsd = _fit_ridge_core(X, y, alpha=alpha_use)
+
+        # Dedicated QB rushing-TD head on anytime_td: excludes snap_ewma_* features (eliminates -45.6 bps
+        # pocket-QB snap=1.0 bleed while preserving v2.8's 3-family ensemble on RB/WR/TE!)
+        qb_td_idx: tuple[int, ...] = ()
+        qb_td_coef: np.ndarray | None = None
+        qb_td_intercept = 0.0
+        qb_td_mu: np.ndarray | None = None
+        qb_td_sd: np.ndarray | None = None
+        qb_td_lgb: Any = None
+        if prop == "anytime_td" and all(c in fcols_prop for c in QB_ANYTIME_TD_COLS):
+            qb_mask = (sub["position"].astype(str) == "QB").to_numpy()
+            if int(np.sum(qb_mask)) >= 20:
+                qb_td_idx = tuple(fcols_prop.index(c) for c in QB_ANYTIME_TD_COLS)
+                X_qb_tr = np.nan_to_num(X_full[qb_mask][:, list(qb_td_idx)], nan=0.0)
+                y_qb_tr = y[qb_mask]
+                if 0 < int(np.sum(y_qb_tr > 0.5)) < len(y_qb_tr):
+                    q_mu = np.nanmean(X_qb_tr, axis=0)
+                    q_sd = np.maximum(1e-6, np.nanstd(X_qb_tr, axis=0))
+                    X_qbs = np.clip((X_qb_tr - q_mu) / q_sd, -5.0, 5.0)
+                    p0_q = float(np.clip(np.mean(y_qb_tr), 1e-4, 1.0 - 1e-4))
+                    w0_q = np.zeros(X_qbs.shape[1] + 1, dtype=np.float64)
+                    w0_q[0] = math.log(p0_q / (1.0 - p0_q))
+                    l2_qb = float(cfg.logit_l2)
+
+                    def _fg_qb(wq: np.ndarray) -> tuple[float, np.ndarray]:
+                        zq = np.clip(wq[0] + X_qbs @ wq[1:], -20.0, 20.0)
+                        pq = 1.0 / (1.0 + np.exp(-zq))
+                        dq = pq - y_qb_tr
+                        gq = np.empty_like(wq)
+                        gq[0] = float(np.sum(dq))
+                        gq[1:] = X_qbs.T @ dq + l2_qb * wq[1:]
+                        ll_q = -np.sum(
+                            y_qb_tr * np.log(np.clip(pq, 1e-12, 1.0))
+                            + (1.0 - y_qb_tr) * np.log(np.clip(1.0 - pq, 1e-12, 1.0))
+                        )
+                        return float(ll_q + 0.5 * l2_qb * np.dot(wq[1:], wq[1:])), gq
+
+                    wq_opt = minimize(_fg_qb, w0_q, jac=True, method="L-BFGS-B").x
+                    qb_td_coef = wq_opt[1:]
+                    qb_td_intercept = float(wq_opt[0])
+                    qb_td_mu = q_mu
+                    qb_td_sd = q_sd
+                    if cfg.model_family != "linear" and len(y_qb_tr) >= 150:
+                        import lightgbm as lgb
+
+                        qb_td_lgb = lgb.LGBMClassifier(
+                            n_estimators=180,
+                            learning_rate=0.03,
+                            num_leaves=15,
+                            min_child_samples=50,
+                            subsample=0.8,
+                            colsample_bytree=0.8,
+                            reg_lambda=10.0,
+                            n_jobs=4,
+                            force_row_wise=True,
+                            random_state=42,
+                            verbose=-1,
+                        )
+                        qb_td_lgb.fit(X_qb_tr, y_qb_tr.astype(int))
 
         lgb_mdl = None
         cb_mdl = None
@@ -2591,8 +2725,7 @@ def fit_nfl_player_prop_models(
             else:
                 w_lin, w_lgb, w_cb = cfg.w_lin, cfg.w_lgb, cfg.w_cb
 
-        # Optional 50% E[Carries] x E[YPC] physical decomposition for rushing_yards (RBs)
-        fcols_prop = _prop_feature_cols(prop)
+        # Optional E[Carries] x E[YPC] physical decomposition for rushing_yards (RBs)
         use_rush_decomp = (
             prop == "rushing_yards"
             and cfg.model_family == "ensemble3"
@@ -2663,9 +2796,11 @@ def fit_nfl_player_prop_models(
             s_va = sub_eval[sub_eval["season"] == s]
             if len(s_tr) < 150 or len(s_va) < 30:
                 continue
-            Xtr = _prop_feature_matrix(s_tr, prop)
+            Xtr_full = _prop_feature_matrix(s_tr, prop)
+            Xtr = Xtr_full[:, list(main_feat_idx)] if main_feat_idx else Xtr_full
             ytr = s_tr[prop].to_numpy(dtype=np.float64)
-            Xva = _prop_feature_matrix(s_va, prop)
+            Xva_full = _prop_feature_matrix(s_va, prop)
+            Xva = Xva_full[:, list(main_feat_idx)] if main_feat_idx else Xva_full
             yva = s_va[prop].to_numpy(dtype=np.float64)
             if kind == "binary":
                 sw, sb, smu, ssd = _fit_logit_core(Xtr, ytr, l2=cfg.logit_l2)
@@ -2736,6 +2871,9 @@ def fit_nfl_player_prop_models(
             sigma_model=sigma_mdl, nb_r=nb_r, calibrator=cal, p_zero_base=p_zero_base,
             qb_rush_fallback=qb_rush_fb, sigma_extra_cols=sig_cols,
             pz_intercept=pz_intercept, pz_slope=pz_slope,
+            sd_mult=sd_mult_use, main_feat_idx=main_feat_idx,
+            qb_td_idx=qb_td_idx, qb_td_coef=qb_td_coef, qb_td_intercept=qb_td_intercept,
+            qb_td_mu=qb_td_mu, qb_td_sd=qb_td_sd, qb_td_lgb=qb_td_lgb,
             decomp_w=decomp_w,
             decomp_car_coef=dc_coef, decomp_car_intercept=dc_int,
             decomp_car_mu=dc_mu, decomp_car_sd=dc_sd,

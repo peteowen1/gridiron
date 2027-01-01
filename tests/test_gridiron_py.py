@@ -889,3 +889,299 @@ def test_props_v28_pre_csh_norm_anti_leakage_and_live_parity() -> None:
     c_h = float(up_healthy[up_healthy["player_id"] == "RB2"]["pre_csh_norm"].iloc[0])
     c_o = float(up_rb1_out[up_rb1_out["player_id"] == "RB2"]["pre_csh_norm"].iloc[0])
     assert c_o > c_h + 0.15 and {"pred_tm_pa", "opp_pa_allow", "exp_py_sh"}.issubset(up_healthy.columns)
+
+
+def test_wave4_yardage_normgamma_sd_mult_and_p_zero() -> None:
+    """Verify rushing_yards & receiving_yards use normal_gamma with p_zero=0.0 and 1.12x OOS SD multiplier."""
+    from gridiron_py import NFLPropConfig, PROP_SPECS, PropHead, alt_line_ladder, normal_gamma_over_prob
+
+    for prop in ("rushing_yards", "receiving_yards"):
+        assert PROP_SPECS[prop]["dist"] == "normal_gamma"
+        assert abs(float(PROP_SPECS[prop]["sd_mult"]) - 1.12) < 1e-12
+
+    cfg = NFLPropConfig()
+    assert abs(cfg.yardage_sd_mult - 1.12) < 1e-12
+
+    head = PropHead(
+        prop="receiving_yards",
+        kind="continuous",
+        dist="normal_gamma",
+        feature_cols=("receiving_yards_fast",),
+        coef=np.array([1.0]),
+        intercept=50.0,
+        feat_mu=np.array([50.0]),
+        feat_sd=np.array([10.0]),
+        resid_sd=25.0,
+        p_zero_base=0.15,
+        sd_mult=1.12,
+    )
+    mu = np.array([20.0, 60.0])
+    n_prev = np.array([8.0, 12.0])
+    sig_raw = head.predict_sigma(mu, n_prev, apply_sd_mult=False)
+    sig_cal = head.predict_sigma(mu, n_prev, apply_sd_mult=True)
+    np.testing.assert_allclose(sig_cal, sig_raw * 1.12, rtol=1e-12, atol=1e-12)
+    # Active-line normal_gamma enforces p_zero == 0.0
+    np.testing.assert_allclose(head.compute_p_zero(mu), 0.0, atol=1e-12)
+
+    p_head = head.predict_over_prob(mu, sig_cal, 49.5)
+    p_ref = normal_gamma_over_prob(mu, sig_cal, 49.5, w_norm=0.50, p_zero=0.0)
+    np.testing.assert_allclose(p_head, p_ref, rtol=1e-12, atol=1e-12)
+
+    # alt_line_ladder parity with normal_gamma(w=0.5, p_zero=0.0) for both yardage props
+    for prop in ("rushing_yards", "receiving_yards"):
+        lad = alt_line_ladder(prop, 62.0, 28.0 * 1.12, p_zero=0.0)
+        expected_49 = round(float(normal_gamma_over_prob(62.0, 28.0 * 1.12, 49.5, w_norm=0.50, p_zero=0.0)), 4)
+        assert lad["49.5+"] == expected_49
+
+
+def test_wave4_qb_anytime_td_excludes_snap_and_preserves_skill_ensemble() -> None:
+    """Verify dedicated QB rushing-TD head excludes snap_ewma_* so pocket QBs don't inherit bellcow-RB TD probs."""
+    from gridiron_py import ANYTIME_TD_COLS, ANYTIME_TD_SKILL_COLS, NFLPropConfig, QB_ANYTIME_TD_COLS, fit_nfl_player_prop_models
+    from gridiron_py.player_props import _prop_feature_matrix
+
+    assert not any("snap" in c for c in QB_ANYTIME_TD_COLS)
+    for req in ("rz_carries_ewma", "qb_scrambles_ewma", "rushing_yards_fast", "rushing_yards_slow"):
+        assert req in QB_ANYTIME_TD_COLS
+    assert set(QB_ANYTIME_TD_COLS).issubset(set(ANYTIME_TD_COLS))
+    assert set(ANYTIME_TD_SKILL_COLS).issubset(set(ANYTIME_TD_COLS))
+
+    # Build synthetic training table where bellcow RBs (snap~0.90) score frequently,
+    # pocket QBs (snap=1.0, rz_carries=0, scrambles=0) rarely rush for TDs, and rushing QBs do.
+    rng = np.random.default_rng(42)
+    rows: list[dict[str, float | int | str]] = []
+    # Need all columns required across PROP_SPECS filters + feature matrices
+    from gridiron_py.player_props import PASS_TDS_COLS, PASS_YARDS_COLS, RECEPTIONS_COLS, REC_YARDS_COLS, RUSH_YARDS_COLS
+
+    all_cols = sorted(
+        set(ANYTIME_TD_COLS)
+        | set(PASS_YARDS_COLS)
+        | set(PASS_TDS_COLS)
+        | set(REC_YARDS_COLS)
+        | set(RECEPTIONS_COLS)
+        | set(RUSH_YARDS_COLS)
+        | {"outdoor_wind", "role_surge_abs"}
+    )
+
+    def _base_row(pos: str, season: int) -> dict[str, float | int | str]:
+        r: dict[str, float | int | str] = {c: 0.0 for c in all_cols}
+        r.update({
+            "season": season,
+            "week": 5,
+            "position": pos,
+            "n_prev_games": 10,
+            "is_starting_qb": 1.0 if pos == "QB" else 0.0,
+            "att_ewma_fast": 32.0 if pos == "QB" else 0.0,
+            "carry_ewma_fast": 16.0 if pos == "RB" else 2.0,
+            "tshare_ewma_fast": 0.22 if pos in ("WR", "TE") else 0.08,
+            "pos_is_qb": 1.0 if pos == "QB" else 0.0,
+            "pos_is_rb": 1.0 if pos == "RB" else 0.0,
+            "pos_is_wr": 1.0 if pos == "WR" else 0.0,
+            "pos_is_te": 1.0 if pos == "TE" else 0.0,
+            "script_total": 45.0,
+            "opp_td_allow": 1.0,
+            "passing_yards": 250.0 if pos == "QB" else 0.0,
+            "passing_tds": 2.0 if pos == "QB" else 0.0,
+            "rushing_yards": 65.0 if pos == "RB" else 15.0,
+            "receiving_yards": 55.0 if pos in ("WR", "TE") else 15.0,
+            "receptions": 4.0 if pos in ("WR", "TE") else 1.0,
+            "anytime_td": 0.0,
+        })
+        return r
+
+    for i in range(180):
+        sea = 2023 if i < 90 else 2024
+        # Bellcow RB (high snap -> high TD) vs backup RB (low snap -> low TD)
+        rb_bell = _base_row("RB", sea)
+        rb_bell["snap_ewma_fast"] = 0.88
+        rb_bell["snap_ewma_slow"] = 0.85
+        rb_bell["rz_carries_ewma"] = 2.8
+        rb_bell["anytime_td_fast"] = 0.55
+        rb_bell["anytime_td_slow"] = 0.50
+        rb_bell["anytime_td"] = float(rng.random() < 0.60)
+        rows.append(rb_bell)
+
+        rb_bak = _base_row("RB", sea)
+        rb_bak["snap_ewma_fast"] = 0.25
+        rb_bak["snap_ewma_slow"] = 0.25
+        rb_bak["rz_carries_ewma"] = 0.3
+        rb_bak["anytime_td_fast"] = 0.08
+        rb_bak["anytime_td_slow"] = 0.08
+        rb_bak["anytime_td"] = float(rng.random() < 0.10)
+        rows.append(rb_bak)
+
+        # WR
+        wr = _base_row("WR", sea)
+        wr["snap_ewma_fast"] = 0.85
+        wr["snap_ewma_slow"] = 0.85
+        wr["anytime_td"] = float(rng.random() < 0.30)
+        rows.append(wr)
+
+        # Pocket QB: snap=1.0, ZERO red-zone carries / scrambles / rushing yards -> ~2% rushing TD!
+        pqb = _base_row("QB", sea)
+        pqb["snap_ewma_fast"] = 1.0
+        pqb["snap_ewma_slow"] = 1.0
+        pqb["snap_last2"] = 1.0
+        pqb["rz_carries_ewma"] = 0.0
+        pqb["qb_scrambles_ewma"] = 0.1
+        pqb["rushing_yards_fast"] = 2.0
+        pqb["rushing_yards_slow"] = 2.0
+        pqb["car_last2"] = 0.5
+        pqb["car_last3"] = 0.5
+        pqb["anytime_td_fast"] = 0.02
+        pqb["anytime_td_slow"] = 0.02
+        pqb["anytime_td"] = float(rng.random() < 0.02)
+        rows.append(pqb)
+
+        # Rushing QB: snap=1.0, high red-zone carries / scrambles / rushing yards -> ~48% rushing TD!
+        rqb = _base_row("QB", sea)
+        rqb["snap_ewma_fast"] = 1.0
+        rqb["snap_ewma_slow"] = 1.0
+        rqb["snap_last2"] = 1.0
+        rqb["rz_carries_ewma"] = 2.4
+        rqb["qb_scrambles_ewma"] = 4.5
+        rqb["rushing_yards_fast"] = 58.0
+        rqb["rushing_yards_slow"] = 52.0
+        rqb["car_last2"] = 9.0
+        rqb["car_last3"] = 8.5
+        rqb["anytime_td_fast"] = 0.45
+        rqb["anytime_td_slow"] = 0.42
+        rqb["anytime_td"] = float(rng.random() < 0.48)
+        rows.append(rqb)
+
+    df_syn = pd.DataFrame(rows)
+    models = fit_nfl_player_prop_models(
+        df_syn,
+        train_min_season=2023,
+        train_max_season=2024,
+        config=NFLPropConfig(model_family="linear", use_oof_nnls=False),
+    )
+    td_head = models.heads["anytime_td"]
+    assert td_head.qb_td_coef is not None and len(td_head.qb_td_idx) == len(QB_ANYTIME_TD_COLS)
+
+    # Probe pocket QB (snap=1.0 vs snap=0.10), rushing QB, and bellcow RB
+    probe_pqb_hi = _base_row("QB", 2025)
+    probe_pqb_hi.update({"snap_ewma_fast": 1.0, "snap_ewma_slow": 1.0, "snap_last2": 1.0, "rz_carries_ewma": 0.0, "qb_scrambles_ewma": 0.0, "rushing_yards_fast": 1.0, "rushing_yards_slow": 1.0, "anytime_td_fast": 0.02, "anytime_td_slow": 0.02})
+    probe_pqb_lo = dict(probe_pqb_hi)
+    probe_pqb_lo.update({"snap_ewma_fast": 0.10, "snap_ewma_slow": 0.10, "snap_last2": 0.10})
+    probe_rqb = dict(probe_pqb_hi)
+    probe_rqb.update({"rz_carries_ewma": 2.4, "qb_scrambles_ewma": 4.5, "rushing_yards_fast": 58.0, "rushing_yards_slow": 52.0, "car_last2": 9.0, "car_last3": 8.5, "anytime_td_fast": 0.45, "anytime_td_slow": 0.42})
+    probe_rb_hi = _base_row("RB", 2025)
+    probe_rb_hi.update({"snap_ewma_fast": 0.90, "snap_ewma_slow": 0.90, "rz_carries_ewma": 2.8, "anytime_td_fast": 0.55, "anytime_td_slow": 0.50})
+    probe_rb_lo = dict(probe_rb_hi)
+    probe_rb_lo.update({"snap_ewma_fast": 0.20, "snap_ewma_slow": 0.20})
+
+    probe_df = pd.DataFrame([probe_pqb_hi, probe_pqb_lo, probe_rqb, probe_rb_hi, probe_rb_lo])
+    preds = td_head.predict(_prop_feature_matrix(probe_df, "anytime_td"))
+    p_pqb_hi, p_pqb_lo, p_rqb, p_rb_hi, p_rb_lo = [float(x) for x in preds]
+
+    # Exact snap invariance on QBs (0.000e+00) while RBs still respond to snap_ewma_*!
+    assert abs(p_pqb_hi - p_pqb_lo) < 1e-12
+    assert p_rb_hi > p_rb_lo + 0.02
+    # Pocket QB stays low (< 0.12) and far below rushing QB and bellcow RB!
+    assert p_pqb_hi < 0.12
+    assert p_rqb > p_pqb_hi + 0.20
+    assert p_rb_hi > p_pqb_hi + 0.25
+
+
+def test_wave4_match_v10_recency_offset_wx_l2_and_line_sd_symmetry() -> None:
+    """Verify match_model v10 recency decay, causal lg_tot_90d offset, weather L2, and exact < 1e-12 symmetry."""
+    from gridiron_py import NFLMatchConfig, TOTAL_WEATHER_FEATS, WeightedHuberTotalModel, build_nfl_match_features, fit_nfl_match_model
+
+    rng = np.random.default_rng(17)
+    teams = ["KC", "BUF", "BAL", "SF", "DET", "PHI"]
+    rows = []
+    # Two-season dataset with scoring shift (2023 low-scoring ~38, 2024 high-scoring ~50) + strong wind effect!
+    idx_g = 0
+    for sea, base_pts in ((2022, 38.0), (2023, 42.0), (2024, 50.0)):
+        for wk in range(1, 15):
+            for k in range(3):
+                ht = teams[(idx_g + k) % len(teams)]
+                at = teams[(idx_g + k + 1) % len(teams)]
+                wind = 22.0 if (wk % 3 == 0 and k == 0) else 4.0
+                tot_true = base_pts - 0.35 * wind + rng.normal(0.0, 5.0)
+                mgn_true = 2.0 + rng.normal(0.0, 9.0)
+                hs = max(0.0, round(0.5 * (tot_true + mgn_true)))
+                as_ = max(0.0, round(0.5 * (tot_true - mgn_true)))
+                rows.append({
+                    "game_id": f"{sea}_{wk:02d}_{at}_{ht}_{k}",
+                    "season": sea,
+                    "week": wk,
+                    "game_type": "REG",
+                    "gameday": (pd.Timestamp(f"{sea}-09-07") + pd.Timedelta(days=(wk - 1) * 7)).strftime("%Y-%m-%d"),
+                    "gametime": "13:00",
+                    "home_team": ht,
+                    "away_team": at,
+                    "location": "Home",
+                    "home_score": hs,
+                    "away_score": as_,
+                    "roof": "outdoors",
+                    "wind": wind,
+                    "temp": 55.0,
+                    "total_line": 44.5,
+                    "spread_line": 2.5,
+                    "home_moneyline": -135.0,
+                    "away_moneyline": 115.0,
+                    "home_rest": 7,
+                    "away_rest": 7,
+                    "div_game": 0,
+                    "home_qb_id": f"QB_{ht}",
+                    "away_qb_id": f"QB_{at}",
+                })
+                idx_g += 1
+
+    gdf = pd.DataFrame(rows)
+    mdf = build_nfl_match_features(gdf, min_season=2022)
+    assert "lg_tot_90d" in mdf.columns
+
+    # 1. Strict causality of lg_tot_90d: mutating the final week's scores must NOT change final week's lg_tot_90d!
+    g_mut = gdf.copy()
+    last_mask = (g_mut["season"] == 2024) & (g_mut["week"] == 14)
+    g_mut.loc[last_mask, "home_score"] = 99.0
+    mdf_mut = build_nfl_match_features(g_mut, min_season=2022)
+    np.testing.assert_allclose(mdf["lg_tot_90d"].to_numpy(float), mdf_mut["lg_tot_90d"].to_numpy(float), rtol=0, atol=1e-12)
+    # 2024 late-season lg_tot_90d must exceed 2022 late-season lg_tot_90d!
+    assert float(mdf[(mdf["season"] == 2024) & (mdf["week"] == 14)]["lg_tot_90d"].mean()) > float(
+        mdf[(mdf["season"] == 2022) & (mdf["week"] == 14)]["lg_tot_90d"].mean()
+    ) + 2.0
+
+    # 2. Fit v10 model and check weather L2 (l2_wx=20 preserves stronger wind penalty than uniform l2_wx=180!)
+    cfg_v10 = NFLMatchConfig()
+    assert cfg_v10.tot_season_hl == 2.0 and cfg_v10.tot_l2_wx == 20.0
+    assert cfg_v10.tot_line_sd_mult == 2.0 and cfg_v10.ats_line_sd_mult == 2.2
+    assert "outdoor_wind" in TOTAL_WEATHER_FEATS
+
+    mdl_v10 = fit_nfl_match_model(mdf, train_min_season=2022, train_max_season=2024, config=cfg_v10)
+    assert isinstance(mdl_v10.tot_huber, WeightedHuberTotalModel)
+    mdl_heavy_wx = fit_nfl_match_model(
+        mdf, train_min_season=2022, train_max_season=2024, config=NFLMatchConfig(tot_l2_wx=180.0)
+    )
+    w_idx = TOTAL_FEATS.index("outdoor_wind")
+    wex_idx = TOTAL_FEATS.index("wind_excess")
+    wind_v10 = float(mdl_v10.tot_huber.coef_[w_idx] + mdl_v10.tot_huber.coef_[wex_idx])
+    wind_heavy = float(mdl_heavy_wx.tot_huber.coef_[w_idx] + mdl_heavy_wx.tot_huber.coef_[wex_idx])
+    assert wind_v10 < 0.0 and abs(wind_v10) > abs(wind_heavy)
+
+    # 3. OOS line-calibration SD (2.0x Totals / 2.2x ATS) damps extreme probs vs 1.0x AND preserves exact < 1e-12 symmetry!
+    r_ab = mdf.iloc[-4:].copy()
+    r_ab["is_home_adv"] = 0.0
+    r_ba = r_ab.copy()
+    for c in MARGIN_FEATS:
+        r_ba[c] = -r_ab[c]
+
+    p_cov_ab = mdl_v10.predict_cover_prob(r_ab, spread_line=3.5)
+    p_cov_ba = mdl_v10.predict_cover_prob(r_ba, spread_line=-3.5)
+    assert float(np.max(np.abs((p_cov_ab + p_cov_ba) - 1.0))) < 1e-12
+
+    p_ov_ab = mdl_v10.predict_over_prob(r_ab, total_line=44.5)
+    p_ov_ba = mdl_v10.predict_over_prob(r_ba, total_line=44.5)
+    assert float(np.max(np.abs(p_ov_ab - p_ov_ba))) < 1e-12
+
+    # 2.0x / 2.2x SD pulls line probabilities strictly closer to 0.5 than 1.0x SD when pred != line!
+    p_cov_raw = mdl_v10.predict_cover_prob(r_ab, spread_line=12.5, sd_mult=1.0)
+    p_cov_cal = mdl_v10.predict_cover_prob(r_ab, spread_line=12.5)
+    assert np.all(np.abs(p_cov_cal - 0.5) < np.abs(p_cov_raw - 0.5))
+
+    p_ov_raw = mdl_v10.predict_over_prob(r_ab, total_line=32.5, sd_mult=1.0)
+    p_ov_cal = mdl_v10.predict_over_prob(r_ab, total_line=32.5)
+    assert np.all(np.abs(p_ov_cal - 0.5) < np.abs(p_ov_raw - 0.5))
+
