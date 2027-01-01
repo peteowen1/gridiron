@@ -11,7 +11,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$repoDir = "C:\dev\gridironverse"
+$repoDir = Split-Path -Parent $PSScriptRoot
 $cacheDir = "C:\dev\local_odds_cache\nfl"
 $logDir = Join-Path $cacheDir "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null

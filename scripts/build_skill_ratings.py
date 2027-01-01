@@ -26,6 +26,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 from gridiron_py import NFL_CACHE_DIR, load_participation_tables, sync_nfl_coordinators
 from gridiron_py.skill_models import (
+    build_ol_combined_ratings,
     evaluate_and_rate_coaches_and_refs,
     evaluate_and_rate_coverage,
     evaluate_and_rate_kickers,
@@ -69,15 +70,10 @@ def build_all_skill_ratings(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str
         pbp, part, games, coordinators=coordinators
     )
 
-    # Combined OL leaderboard (Gap-Weighted Run-Blocking + xPressure Pass-Protection!)
-    ol_comb = ol_run_df.merge(
-        ol_pass_df[["player_id", "pass_snaps_eff", "ol_passpro_epa_per_snap", "ol_passpro_pts_per_game"]],
-        on="player_id", how="outer",
+    # Combined OL leaderboard (Gap-Weighted Run-Blocking + xPressure Pass-Pro + EB False Start & Holding!)
+    oos_ol_pen, ol_comb = build_ol_combined_ratings(
+        ol_run_df, ol_pass_df, pbp=pbp, snap_counts=snaps,
     )
-    ol_comb["ol_runblock_pts_per_game"] = ol_comb["ol_runblock_pts_per_game"].fillna(0.0)
-    ol_comb["ol_passpro_pts_per_game"] = ol_comb["ol_passpro_pts_per_game"].fillna(0.0)
-    ol_comb["ol_total_pts_per_game"] = (ol_comb["ol_runblock_pts_per_game"] + ol_comb["ol_passpro_pts_per_game"]).round(3)
-    ol_comb = ol_comb.sort_values("ol_total_pts_per_game", ascending=False).reset_index(drop=True)
 
     # Pure EDGE + IDL Pass-Rushers (cleanly separated from Off-Ball LBs!)
     def_rush_df = def_rush_all_df[def_rush_all_df["def_role"].isin(["EDGE", "IDL"])].reset_index(drop=True)
@@ -144,6 +140,7 @@ def build_all_skill_ratings(cache_dir: pathlib.Path = NFL_CACHE_DIR) -> dict[str
             "xcomp_xyac": oos_ps,
             "xry": oos_ry,
             "xpressure": oos_pp,
+            "ol_penalties": oos_ol_pen,
             "xcoverage": oos_cov,
             "coaches_refs": oos_cr,
         },
