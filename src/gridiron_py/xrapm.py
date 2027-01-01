@@ -69,7 +69,23 @@ def compute_player_epv_wpa_credit(
     plays: pd.DataFrame,
     snap_counts: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Assign strictly agnostic ``delta_epv_geo`` and ``wpa_neutral`` credit to offensive & defensive players."""
+    """Assign strictly agnostic ``delta_epv_geo`` and ``wpa_neutral`` credit to offensive & defensive players.
+
+    Includes strictly-OOS-validated penalty attributions when penalty columns / ``no_play`` rows are present:
+      - **WR DPI Drawn (`no_play` DPI):** resolves targeted WR GSIS ID from ``desc`` and credits ``WR_DPI_SHARE``
+        (``0.48``) of DPI ``delta_epv_geo`` / ``wpa_neutral`` to ``epv_rec``.
+      - **DB Coverage Penalties (`DPI`, `Defensive Holding`, `Illegal Contact`):** deducts penalty EPV/WPA cost
+        from the penalized defender's ``epv_def`` (both ``no_play`` and live-play penalty yardage).
+      - **QB Live-RTP Strip:** removes inflated live-play ``Roughing the Passer`` (``play_type == "pass"``)
+        bonus EPV/WPA from QB passing credit.
+    """
+    from .scheme_and_penalties import (
+        DB_COV_PEN_TYPES,
+        RTP_PEN_TYPES,
+        WR_DPI_SHARE,
+        extract_dpi_drawn_plays,
+    )
+
     scrim = plays[plays["play_type"].isin(["pass", "run"])].copy()
     if "delta_epv_geo" not in scrim.columns:
         raise ValueError("plays must contain delta_epv_geo (run add_epv_vars first)")
@@ -105,17 +121,28 @@ def compute_player_epv_wpa_credit(
     ay = pd.to_numeric(scrim.get("air_yards", 0), errors="coerce").fillna(0.0).to_numpy(float)
     yg = pd.to_numeric(scrim.get("yards_gained", 0), errors="coerce").fillna(0.0).to_numpy(float)
 
+    # Identify live-play Roughing the Passer rows (play_type == "pass" & penalty == 1 & RTP)
+    has_pen_cols = ("penalty" in scrim.columns) and ("penalty_type" in scrim.columns)
+    if has_pen_cols:
+        scrim_is_pen = pd.to_numeric(scrim["penalty"], errors="coerce").fillna(0.0).to_numpy() > 0.5
+        scrim_ptype = scrim["penalty_type"].fillna("").astype(str).to_numpy()
+        is_live_rtp = is_pass & scrim_is_pen & np.isin(scrim_ptype, list(RTP_PEN_TYPES))
+    else:
+        scrim_is_pen = np.zeros(len(scrim), dtype=bool)
+        scrim_ptype = np.full(len(scrim), "", dtype=object)
+        is_live_rtp = np.zeros(len(scrim), dtype=bool)
+
     # Balanced air-yards / YAC pass credit: WR earns ~55% on screens/YAC and ~42-50% on downfield routes
     # (prevents 2x penalty on deep/intermediate alpha WRs vs bubble-screen YAC receivers!)
     air_ratio = np.where(yg > 1.0, np.clip(ay / np.maximum(1.0, yg), 0.15, 0.90), 0.55)
     qb_comp_share = 0.42 + 0.18 * air_ratio
 
     qb_share = np.where(
-        is_pass,
+        is_pass & (~is_live_rtp),
         np.where(is_sack | (~has_rec), 1.0, np.where(is_comp, qb_comp_share, 0.65)),
         0.0,
     )
-    rec_share = np.where(is_pass & has_rec & (~is_sack), 1.0 - qb_share, 0.0)
+    rec_share = np.where(is_pass & has_rec & (~is_sack) & (~is_live_rtp), 1.0 - qb_share, 0.0)
 
     _emit("passer_player_id", epv * qb_share, wpa * qb_share, "pass")
     _emit("receiver_player_id", epv * rec_share, wpa * rec_share, "rec")
@@ -132,6 +159,62 @@ def compute_player_epv_wpa_credit(
     _emit("tackle_for_loss_1_player_id", np.where((~is_sack) & (~is_int), 0.75 * def_epv, 0.0), np.where((~is_sack) & (~is_int), 0.75 * def_wpa, 0.0), "def")
     has_tfl = scrim["tackle_for_loss_1_player_id"].notna().to_numpy() if "tackle_for_loss_1_player_id" in scrim.columns else np.zeros(len(scrim), dtype=bool)
     _emit("solo_tackle_1_player_id", np.where((~is_sack) & (~is_int) & (~has_tfl), 0.35 * def_epv, 0.0), np.where((~is_sack) & (~is_int) & (~has_tfl), 0.35 * def_wpa, 0.0), "def")
+
+    # Live-play DB pass-coverage penalties (e.g., Defensive Holding / Illegal Contact on live plays)
+    if has_pen_cols and "penalty_player_id" in scrim.columns:
+        is_live_db_cov = scrim_is_pen & np.isin(scrim_ptype, list(DB_COV_PEN_TYPES))
+        if is_live_db_cov.any():
+            pyds = pd.to_numeric(scrim.get("penalty_yards", 0.0), errors="coerce").fillna(0.0).to_numpy(float)
+            live_cost = np.clip(0.075 * pyds, 0.0, 2.5)
+            live_cost = np.where(live_cost < 0.05, np.clip(epv, 0.0, 2.5), live_cost)
+            _emit("penalty_player_id", np.where(is_live_db_cov, -live_cost, 0.0), np.zeros(len(scrim)), "def")
+
+    # Penalty no_play attributions (WR DPI Drawn positive credit + DB DPI/DefHold/IC negative cost)
+    if ("penalty" in plays.columns) and ("penalty_type" in plays.columns):
+        dpi_df = extract_dpi_drawn_plays(
+            plays,
+            epa_col="delta_epv_geo",
+            wpa_col="wpa_neutral" if has_wpa else None,
+        )
+        if not dpi_df.empty:
+            wr_dpi_epv = WR_DPI_SHARE * dpi_df["dpi_epa"].to_numpy(dtype=np.float64)
+            wr_dpi_wpa = WR_DPI_SHARE * dpi_df["dpi_wpa"].to_numpy(dtype=np.float64)
+            m_wr = dpi_df["receiver_player_id"].notna() & (dpi_df["receiver_player_id"].astype(str) != "") & (np.abs(wr_dpi_epv) > 1e-12)
+            if m_wr.any():
+                acc_rows.append(pd.DataFrame({
+                    "season": dpi_df.loc[m_wr, "season"].to_numpy(dtype=np.int32),
+                    "game_id": dpi_df.loc[m_wr, "game_id"].astype(str).to_numpy(),
+                    "player_id": dpi_df.loc[m_wr, "receiver_player_id"].astype(str).to_numpy(),
+                    "role": "rec",
+                    "epv": wr_dpi_epv[m_wr.to_numpy()],
+                    "wpa": wr_dpi_wpa[m_wr.to_numpy()],
+                }))
+
+        if "penalty_player_id" in plays.columns:
+            no_play_mask = (
+                (plays["play_type"].astype(str) == "no_play")
+                & (pd.to_numeric(plays["penalty"], errors="coerce").fillna(0.0) > 0.5)
+                & plays["penalty_type"].fillna("").astype(str).isin(DB_COV_PEN_TYPES)
+                & plays["penalty_player_id"].notna()
+                & (plays["penalty_player_id"].astype(str) != "")
+            )
+            if no_play_mask.any():
+                np_db = plays.loc[no_play_mask]
+                np_epv = pd.to_numeric(np_db["delta_epv_geo"], errors="coerce").fillna(0.0).to_numpy(float)
+                np_yds = pd.to_numeric(np_db.get("penalty_yards", 0.0), errors="coerce").fillna(0.0).to_numpy(float) if "penalty_yards" in np_db.columns else np.zeros(len(np_db))
+                np_cost = np.clip(np_epv, 0.0, 5.0)
+                np_cost = np.where(np_cost < 0.05, np.clip(0.075 * np_yds, 0.0, 5.0), np_cost)
+                np_wpa = pd.to_numeric(np_db["wpa_neutral"], errors="coerce").fillna(0.0).to_numpy(float) if has_wpa else np.zeros(len(np_db))
+                m_c = np_cost > 1e-12
+                if m_c.any():
+                    acc_rows.append(pd.DataFrame({
+                        "season": np_db["season"].to_numpy(dtype=np.int32)[m_c],
+                        "game_id": np_db["game_id"].astype(str).to_numpy()[m_c],
+                        "player_id": np_db["penalty_player_id"].astype(str).to_numpy()[m_c],
+                        "role": "def",
+                        "epv": -np_cost[m_c],
+                        "wpa": -np.clip(np_wpa[m_c], 0.0, 1.0),
+                    }))
 
     if not acc_rows:
         return pd.DataFrame()

@@ -80,7 +80,8 @@ PBP_EPV_LOAD_COLS: tuple[str, ...] = (
     "pass_defense_1_player_id", "tackle_for_loss_1_player_id",
     "solo_tackle_1_player_id", "assist_tackle_1_player_id",
     "fumble_recovery_1_player_id", "fumble_recovery_1_team",
-    "fixed_drive", "penalty",
+    "fixed_drive", "penalty", "penalty_team", "penalty_player_id",
+    "penalty_player_name", "penalty_type", "penalty_yards", "desc",
 )
 
 

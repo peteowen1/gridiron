@@ -61,7 +61,8 @@ PBP_SKILL_COLS: tuple[str, ...] = (
     "passer_player_id", "passer_player_name", "receiver_player_id", "receiver_player_name",
     "rusher_player_id", "rusher_player_name",
     "interception_player_id", "pass_defense_1_player_id", "solo_tackle_1_player_id",
-    "home_coach", "away_coach", "penalty", "penalty_yards", "penalty_team", "penalty_type", "first_down_penalty",
+    "home_coach", "away_coach", "penalty", "penalty_yards", "penalty_team", "penalty_type",
+    "penalty_player_id", "penalty_player_name", "first_down_penalty", "desc",
 )
 
 XFG_FEATS: tuple[str, ...] = (
@@ -122,8 +123,10 @@ def _enrich_env_columns(df: pd.DataFrame) -> pd.DataFrame:
         dtype=np.float64,
         count=len(d),
     )
-    wind_raw = pd.to_numeric(d.get("wind", 6.0), errors="coerce").fillna(6.0).to_numpy(float)
-    temp_raw = pd.to_numeric(d.get("temp", 62.0), errors="coerce").fillna(62.0).to_numpy(float)
+    wind_s = d["wind"] if "wind" in d.columns else pd.Series(6.0, index=d.index)
+    temp_s = d["temp"] if "temp" in d.columns else pd.Series(62.0, index=d.index)
+    wind_raw = pd.to_numeric(wind_s, errors="coerce").fillna(6.0).to_numpy(float)
+    temp_raw = pd.to_numeric(temp_s, errors="coerce").fillna(62.0).to_numpy(float)
     d["outdoor_wind"] = np.where(d["is_dome"] > 0.5, 0.0, np.clip(wind_raw, 0.0, 35.0))
     d["wind_excess"] = np.maximum(0.0, d["outdoor_wind"] - 10.0)
     d["outdoor_cold"] = np.where(d["is_dome"] > 0.5, 0.0, np.maximum(0.0, 40.0 - temp_raw))
@@ -801,8 +804,28 @@ def evaluate_and_rate_passing(
     all_db["epa"] = pd.to_numeric(all_db["epa"], errors="coerce").fillna(0.0)
     all_db["sack"] = pd.to_numeric(all_db["sack"], errors="coerce").fillna(0.0)
 
+    # Strip live-play accepted Roughing the Passer (play_type == "pass") inflation from QB/WR EPA skill!
+    from .scheme_and_penalties import RTP_PEN_TYPES, rate_wr_dpi_drawn
+
+    def _live_rtp_mask(df_in: pd.DataFrame) -> pd.Series:
+        if "penalty" not in df_in.columns or "penalty_type" not in df_in.columns:
+            return pd.Series(False, index=df_in.index)
+        return (
+            (pd.to_numeric(df_in["penalty"], errors="coerce").fillna(0.0) > 0.5)
+            & df_in["penalty_type"].fillna("").astype(str).isin(RTP_PEN_TYPES)
+        )
+
+    rtp_db_mask = _live_rtp_mask(all_db)
+    rtp_oos_mask = rtp_db_mask & (all_db["season"] > train_max_season)
+    n_live_rtp_oos = int(rtp_oos_mask.sum())
+    live_rtp_epa_oos = float(all_db.loc[rtp_oos_mask, "epa"].sum()) if n_live_rtp_oos else 0.0
+    if rtp_db_mask.any():
+        all_db = all_db.loc[~rtp_db_mask].copy()
+    rtp_targ_mask = _live_rtp_mask(ps_targ)
+    ps_targ_epa = ps_targ.loc[~rtp_targ_mask].copy() if rtp_targ_mask.any() else ps_targ
+
     # 1) Chronological OOS-CV selects exact (lambda_qb, lambda_wr) on targeted passes (no sack leak!)
-    lq_epa, lw_epa = _cv_joint_pass_lambdas(ps_targ[ps_targ["season"] <= train_max_season], "epa", val_season=train_max_season, hl_days=hl_days)
+    lq_epa, lw_epa = _cv_joint_pass_lambdas(ps_targ_epa[ps_targ_epa["season"] <= train_max_season], "epa", val_season=train_max_season, hl_days=hl_days)
     lq_cp, lw_cp = _cv_joint_pass_lambdas(ps_targ[ps_targ["season"] <= train_max_season], "cpoe_play", val_season=train_max_season, hl_days=hl_days)
     k_yac = estimate_eb_k_prior(
         ps_targ[(ps_targ["season"] <= train_max_season) & ps_targ["yac_oe_play"].notna()],
@@ -810,13 +833,13 @@ def evaluate_and_rate_passing(
     )
 
     # 2) Solve Joint QB + WR + Season-Def Pass EPA on targeted passes -> strictly zero-centered WR effects!
-    X_tepa, _, roles_e, pids_e = _build_joint_pass_design(ps_targ)
-    w_tepa = _recency_weights(ps_targ["gameday_dt"], hl_days=hl_days)
+    X_tepa, _, roles_e, pids_e = _build_joint_pass_design(ps_targ_epa)
+    w_tepa = _recency_weights(ps_targ_epa["gameday_dt"], hl_days=hl_days)
     lams_e = np.array([lq_epa if rl == "qb" else (lw_epa if rl == "wr" else 400.0) for rl in roles_e] + [1.0])
-    beta_tepa = _solve_scaled_ridge(X_tepa, ps_targ["epa"].to_numpy(float), w_tepa, lams_e)[: len(roles_e)]
+    beta_tepa = _solve_scaled_ridge(X_tepa, ps_targ_epa["epa"].to_numpy(float), w_tepa, lams_e)[: len(roles_e)]
     raw_wr_map = {pids_e[i]: float(beta_tepa[i]) for i, rl in enumerate(roles_e) if rl == "wr"}
     # Strictly zero-center WR effects across recency-weighted targets so WR sum == 0 (exact conservation!)
-    wr_play_vals = ps_targ["receiver_player_id"].astype(str).map(raw_wr_map).fillna(0.0).to_numpy(float)
+    wr_play_vals = ps_targ_epa["receiver_player_id"].astype(str).map(raw_wr_map).fillna(0.0).to_numpy(float)
     wr_mean_shift = float(np.average(wr_play_vals, weights=w_tepa))
     wr_epa_map = {pid: val - wr_mean_shift for pid, val in raw_wr_map.items()}
 
@@ -852,11 +875,14 @@ def evaluate_and_rate_passing(
 
     # 4) Solve Joint QB + WR + Season-Def CPOE / CatchOE (decouples QB accuracy from WR hands!)
     X_cp, _, roles_c, pids_c = _build_joint_pass_design(ps_targ)
-    w_cp = w_tepa
+    w_cp = _recency_weights(ps_targ["gameday_dt"], hl_days=hl_days)
     lams_c = np.array([lq_cp if rl == "qb" else (lw_cp if rl == "wr" else 400.0) for rl in roles_c] + [1.0])
     beta_cp = _solve_scaled_ridge(X_cp, ps_targ["cpoe_play"].to_numpy(float), w_cp, lams_c)[: len(roles_c)]
     qb_cpoe_map = {pids_c[i]: float(beta_cp[i]) for i, rl in enumerate(roles_c) if rl == "qb"}
     wr_catch_map = {pids_c[i]: float(beta_cp[i]) for i, rl in enumerate(roles_c) if rl == "wr"}
+
+    # 5) Causal EB-shrunk WR DPI Drawn attribution (from no_play DPI desc regex!)
+    wr_dpi_oos, wr_dpi_df = rate_wr_dpi_drawn(pbp, train_max_season=train_max_season, hl_days=hl_days)
 
     oos = {
         "n_passes": int(ok_cp.sum()),
@@ -873,6 +899,9 @@ def evaluate_and_rate_passing(
         "cv_lambda_all_db_qb": lq_db,
         "cv_lambda_cpoe_qb_wr": [lq_cp, lw_cp],
         "eb_k_prior_yac": round(k_yac, 1),
+        "n_live_rtp_stripped_oos": n_live_rtp_oos,
+        "live_rtp_epa_stripped_oos": round(live_rtp_epa_oos, 2),
+        "wr_dpi_drawn": wr_dpi_oos,
     }
 
     name_map, pos_map = _lookup_maps(players_bio)
@@ -957,13 +986,26 @@ def evaluate_and_rate_passing(
     wr["yac_oe_per_rec"] = (wr["w_yac_oe"] / (wr["w_comp"] + k_yac)).round(2)
     wr["yds_per_snap"] = (wr["w_yds"] / (np.maximum(wr["snaps_eff"], wr["tgt_eff"] * 2.5) + 250.0)).round(3)
     wr["wr_epa_per_tgt"] = [round(wr_epa_map.get(str(p), 0.0), 4) for p in wr["player_id"]]
-    # Exact joint marginal Expected Points added per game (zero double-counting with QB!)
-    wr["wr_rec_pts_per_game"] = (wr["wr_epa_per_tgt"] * wr["tgt_per_game"]).round(2)
+    # Exact joint marginal Expected Points added per game (scrimmage + causal EB WR DPI Drawn!)
+    wr["wr_scrim_pts_per_game"] = (wr["wr_epa_per_tgt"] * wr["tgt_per_game"]).round(2)
+    if not wr_dpi_df.empty:
+        wr["player_id"] = wr["player_id"].astype(str)
+        wr = wr.merge(
+            wr_dpi_df[["player_id", "dpi_drawn_raw", "wr_dpi_pts_per_game"]],
+            on="player_id", how="left",
+        )
+    else:
+        wr["dpi_drawn_raw"] = 0
+        wr["wr_dpi_pts_per_game"] = 0.0
+    wr["dpi_drawn_raw"] = wr["dpi_drawn_raw"].fillna(0).astype(int)
+    wr["wr_dpi_pts_per_game"] = wr["wr_dpi_pts_per_game"].fillna(0.0).round(3)
+    wr["wr_rec_pts_per_game"] = (wr["wr_scrim_pts_per_game"] + wr["wr_dpi_pts_per_game"]).round(2)
     wr["tgt_eff"] = wr["tgt_eff"].round(1)
     wr["snaps_eff"] = wr["snaps_eff"].round(1)
     wr_ratings = wr[[
         "player_id", "player_name", "position", "last_season", "tgt_raw", "tgt_eff", "tgt_per_game",
-        "catch_oe_pct", "yac_oe_per_rec", "yds_per_snap", "wr_epa_per_tgt", "wr_rec_pts_per_game",
+        "catch_oe_pct", "yac_oe_per_rec", "yds_per_snap", "wr_epa_per_tgt",
+        "dpi_drawn_raw", "wr_dpi_pts_per_game", "wr_scrim_pts_per_game", "wr_rec_pts_per_game",
     ]].sort_values("wr_rec_pts_per_game", ascending=False).reset_index(drop=True)
 
     return mdl, oos, qb_ratings, wr_ratings
@@ -1659,6 +1701,58 @@ def evaluate_and_rate_pass_pro_rush(
     return oos, ol_df, pr_df
 
 
+def build_ol_combined_ratings(
+    ol_run_df: pd.DataFrame,
+    ol_pass_df: pd.DataFrame,
+    *,
+    pbp: pd.DataFrame | None = None,
+    snap_counts: pd.DataFrame | None = None,
+    train_max_season: int = 2024,
+    hl_days: float = 420.0,
+) -> tuple[dict[str, Any], pd.DataFrame]:
+    """Combine Gap-Weighted OL Run-Blocking, xPressure Pass-Pro, and causal EB False Start + Holding discipline."""
+    from .scheme_and_penalties import rate_ol_penalties
+
+    pass_keep = [c for c in ("player_id", "player_name", "position", "ol_slot", "last_season", "pass_snaps_eff", "ol_passpro_epa_per_snap", "ol_passpro_pts_per_game") if c in ol_pass_df.columns]
+    ol_comb = ol_run_df.merge(
+        ol_pass_df[pass_keep],
+        on="player_id", how="outer", suffixes=("", "_pass"),
+    )
+    for meta_c in ("player_name", "position", "ol_slot", "last_season"):
+        if f"{meta_c}_pass" in ol_comb.columns:
+            ol_comb[meta_c] = ol_comb[meta_c].combine_first(ol_comb[f"{meta_c}_pass"])
+            ol_comb = ol_comb.drop(columns=[f"{meta_c}_pass"])
+
+    ol_comb["ol_runblock_pts_per_game"] = pd.to_numeric(ol_comb.get("ol_runblock_pts_per_game", 0.0), errors="coerce").fillna(0.0)
+    ol_comb["ol_passpro_pts_per_game"] = pd.to_numeric(ol_comb.get("ol_passpro_pts_per_game", 0.0), errors="coerce").fillna(0.0)
+    ol_comb["ol_block_pts_per_game"] = (ol_comb["ol_runblock_pts_per_game"] + ol_comb["ol_passpro_pts_per_game"]).round(3)
+
+    if pbp is not None and not pbp.empty:
+        ol_pen_oos, ol_pen_df = rate_ol_penalties(
+            pbp, snap_counts=snap_counts, train_max_season=train_max_season, hl_days=hl_days,
+        )
+    else:
+        ol_pen_oos, ol_pen_df = {"n_flags": 0, "eb_k_prior": 36.0}, pd.DataFrame()
+
+    if not ol_pen_df.empty:
+        ol_comb["player_id"] = ol_comb["player_id"].astype(str)
+        ol_comb = ol_comb.merge(
+            ol_pen_df[["player_id", "false_start_raw", "off_hold_raw", "ol_pen_pts_per_game"]],
+            on="player_id", how="left",
+        )
+    else:
+        ol_comb["false_start_raw"] = 0
+        ol_comb["off_hold_raw"] = 0
+        ol_comb["ol_pen_pts_per_game"] = 0.0
+
+    ol_comb["false_start_raw"] = ol_comb["false_start_raw"].fillna(0).astype(int)
+    ol_comb["off_hold_raw"] = ol_comb["off_hold_raw"].fillna(0).astype(int)
+    ol_comb["ol_pen_pts_per_game"] = ol_comb["ol_pen_pts_per_game"].fillna(0.0).round(3)
+    ol_comb["ol_total_pts_per_game"] = (ol_comb["ol_block_pts_per_game"] + ol_comb["ol_pen_pts_per_game"]).round(3)
+    ol_comb = ol_comb.sort_values("ol_total_pts_per_game", ascending=False).reset_index(drop=True)
+    return ol_pen_oos, ol_comb
+
+
 # ---------------------------------------------------------------------------
 # 6. Secondary & Linebacker Coverage Model (xCoverage: Empirical Zone Shares + OLS INT/PD Prior)
 # ---------------------------------------------------------------------------
@@ -1877,6 +1971,21 @@ def evaluate_and_rate_coverage(
 
     last_sea_map, def_share_map, med_cov_share = _compute_def_snap_share(snap_counts, pbp, hl_days=hl_days)
 
+    # Causal EB-shrunk DB Pass-Coverage Penalty Discipline (DPI + Def Holding + Illegal Contact, incl. no_play!)
+    from .scheme_and_penalties import rate_db_coverage_penalties
+
+    db_pen_oos, db_pen_df = rate_db_coverage_penalties(
+        pbp, snap_counts=snap_counts, train_max_season=train_max_season, hl_days=hl_days,
+    )
+    db_pen_map: dict[str, tuple[int, int, float]] = {}
+    if not db_pen_df.empty:
+        for r_dp in db_pen_df.itertuples(index=False):
+            db_pen_map[str(r_dp.player_id)] = (
+                int(r_dp.dpi_pen_raw),
+                int(r_dp.def_hold_pen_raw),
+                float(r_dp.db_cov_pen_pts_per_game),
+            )
+
     cb_rows, saf_rows, lb_rows = [], [], []
     for i, (pid, rl) in enumerate(idx_to_key):
         if rl != "cov":
@@ -1886,6 +1995,8 @@ def evaluate_and_rate_coverage(
             continue
         it_w, pd_w = ind_cov_map.get(pid, (0.0, 0.0))
         sh = def_share_map.get(pid, med_cov_share)
+        cov_scrim = float(sh * tm_att_pg * float(beta_cov[i]))
+        dpi_n_db, dh_n_db, cov_pen_pts = db_pen_map.get(str(pid), (0, 0, 0.0)) if bkt in ("CB", "SAF") else (0, 0, 0.0)
         row = {
             "player_id": pid,
             "player_name": name_map.get(pid, pid),
@@ -1897,9 +2008,13 @@ def evaluate_and_rate_coverage(
             "def_snap_share": round(sh, 3),
             "ints_eff": round(it_w, 1),
             "pds_eff": round(pd_w, 1),
+            "dpi_pen_raw": dpi_n_db,
+            "def_hold_pen_raw": dh_n_db,
             "ind_cov_prior_per_snap": round(float(prior_vec[i]), 5),
             "cov_epa_per_snap": round(float(beta_cov[i]), 5),
-            "cov_pts_per_game": round(sh * tm_att_pg * float(beta_cov[i]), 3),
+            "cov_scrim_pts_per_game": round(cov_scrim, 3),
+            "cov_pen_pts_per_game": round(cov_pen_pts, 3),
+            "cov_pts_per_game": round(cov_scrim + cov_pen_pts, 3),
         }
         if bkt == "CB":
             cb_rows.append(row)
@@ -1908,9 +2023,9 @@ def evaluate_and_rate_coverage(
         elif bkt == "OFFBALL_LB":
             lb_rows.append(row)
 
-    cb_df = pd.DataFrame(cb_rows).sort_values("cov_pts_per_game", ascending=False).reset_index(drop=True)
-    saf_df = pd.DataFrame(saf_rows).sort_values("cov_pts_per_game", ascending=False).reset_index(drop=True)
-    lb_cov_df = pd.DataFrame(lb_rows).sort_values("cov_pts_per_game", ascending=False).reset_index(drop=True)
+    cb_df = pd.DataFrame(cb_rows).sort_values("cov_pts_per_game", ascending=False).reset_index(drop=True) if cb_rows else pd.DataFrame()
+    saf_df = pd.DataFrame(saf_rows).sort_values("cov_pts_per_game", ascending=False).reset_index(drop=True) if saf_rows else pd.DataFrame()
+    lb_cov_df = pd.DataFrame(lb_rows).sort_values("cov_pts_per_game", ascending=False).reset_index(drop=True) if lb_rows else pd.DataFrame()
 
     oos_cov = {
         "n_passes_cov": int(len(ps[ps["season"] > train_max_season])),
@@ -1921,6 +2036,7 @@ def evaluate_and_rate_coverage(
         "zone_shares_deep_wr": {k: round(v, 3) for k, v in zone_shares[("deep", "WR")].items()},
         "zone_shares_short_mid_te": {k: round(v, 3) for k, v in zone_shares[("short_mid", "TE")].items()},
         "median_team_pass_att_per_game": round(tm_att_pg, 1),
+        "db_cov_penalties": db_pen_oos,
     }
     return oos_cov, cb_df, saf_df, lb_cov_df
 
