@@ -94,6 +94,15 @@ TOTAL_FEATS: tuple[str, ...] = (
     "div_game",
 )
 
+TOTAL_WEATHER_FEATS: frozenset[str] = frozenset({
+    "is_dome",
+    "outdoor_wind",
+    "wind_excess",
+    "outdoor_cold",
+    "outdoor_precip",
+    "wind_cold_int",
+})
+
 SIGMA_MGN_EXTRA: tuple[str, ...] = ("ridge_epistemic_sd", "qb_unc_sum", "outdoor_wind", "div_game", "is_wk18")
 SIGMA_TOT_EXTRA: tuple[str, ...] = ("ridge_epistemic_sd", "qb_unc_sum", "outdoor_wind", "is_dome", "is_wk18")
 MLE_EP_FEATS: tuple[str, ...] = ("ridge_epistemic_sd", "qb_unc_sum")
@@ -163,13 +172,39 @@ class EpistemicVarianceMLE:
         return al_sd, ep_sd, tot_sd
 
 
+@dataclass
+class WeightedHuberTotalModel:
+    """Recency-weighted + feature-specific L2 Huber Total regressor (v10).
+
+    Exposes ``.coef_``, ``.intercept_``, and ``.predict(Xts)`` for drop-in compatibility with
+    ``sklearn.linear_model.HuberRegressor`` while supporting causal ``lg_tot_90d`` offset prediction.
+    """
+
+    coef_: np.ndarray
+    intercept_: float
+    use_lg_offset: bool = True
+
+    def predict(self, Xts: np.ndarray, lg_tot_90d: np.ndarray | None = None) -> np.ndarray:
+        pred = self.intercept_ + np.asarray(Xts, dtype=np.float64) @ self.coef_
+        if lg_tot_90d is not None:
+            return np.asarray(lg_tot_90d, dtype=np.float64) + pred
+        return pred
+
+
 @dataclass(frozen=True)
 class NFLMatchConfig:
     ridge_alpha_mgn: float = 180.0
     logit_l2_ml: float = 40.0
     ml_logit_weight: float = 0.65      # 65% Direct Anti-Symmetric Logistic + 35% GH Student-t
-    huber_alpha_tot: float = 15.0      # Tuned on 2021-2024 TUNE (fixes High/Low Totals tail compression)
+    huber_alpha_tot: float = 15.0      # Legacy fallback param (v10 uses tot_l2_base / tot_l2_wx)
     huber_epsilon: float = 1.35
+    tot_season_hl: float = 2.0         # v10 Totals recency decay half-life (seasons)
+    tot_l2_base: float = 180.0         # v10 Totals L2 penalty on non-weather features
+    tot_l2_wx: float = 20.0            # v10 Totals lighter L2 penalty on weather features (cuts High-Wind bias -0.39 -> -0.05)
+    tot_huber_delta: float = 14.0      # v10 Huber loss threshold in points
+    tot_use_lg_offset: bool = True     # v10 Causal 90-day league scoring offset (lg_tot_90d)
+    tot_line_sd_mult: float = 2.0      # v10 OOS line-calibration SD multiplier for Over/Under (-125.7 bps dLL)
+    ats_line_sd_mult: float = 2.2      # v10 OOS line-calibration SD multiplier for Spread Cover (-108.3 bps dLL)
     t_df_mgn: float = 18.0
     t_df_tot: float = 100.0            # Gaussian Totals (CLT over ~12-16 drives/game; -36 bps locked 25-26 vs df=14!)
     qb_cold_prior_epa: float = -0.09
@@ -196,7 +231,7 @@ class NFLMatchModel:
     mgn_sd: np.ndarray
     mgn_resid_sd: float
     ml_logit_coef: np.ndarray
-    tot_huber: HuberRegressor
+    tot_huber: WeightedHuberTotalModel | HuberRegressor
     tot_mu: np.ndarray
     tot_sd: np.ndarray
     tot_resid_sd: float
@@ -216,7 +251,14 @@ class NFLMatchModel:
 
         Xt = df[list(TOTAL_FEATS)].to_numpy(dtype=np.float64)
         Xts = np.nan_to_num((Xt - self.tot_mu) / self.tot_sd, nan=0.0)
-        ptot = self.tot_huber.predict(Xts)
+        if isinstance(self.tot_huber, WeightedHuberTotalModel):
+            if self.tot_huber.use_lg_offset and "lg_tot_90d" in df.columns:
+                lg_off = np.nan_to_num(df["lg_tot_90d"].to_numpy(dtype=np.float64), nan=44.5)
+            else:
+                lg_off = np.full(len(df), 44.5, dtype=np.float64)
+            ptot = self.tot_huber.predict(Xts, lg_tot_90d=lg_off)
+        else:
+            ptot = self.tot_huber.predict(Xts)
 
         n_eff_min = np.minimum(
             df["h_n_eff"].to_numpy(dtype=np.float64),
@@ -293,33 +335,47 @@ class NFLMatchModel:
         comp = self.predict_components(df)
         return comp["pred_total"], comp["pred_margin"]
 
-    def predict_cover_prob(self, df: pd.DataFrame, spread_line: np.ndarray | float) -> np.ndarray:
-        """P(home_score - away_score > spread_line) under GH-integrated Student-t."""
+    def predict_cover_prob(
+        self,
+        df: pd.DataFrame,
+        spread_line: np.ndarray | float,
+        *,
+        sd_mult: float | None = None,
+    ) -> np.ndarray:
+        """P(home_score - away_score > spread_line) under GH-integrated Student-t with OOS line-calibration SD."""
         comp = self.predict_components(df)
+        mult = max(0.1, float(self.config.ats_line_sd_mult if sd_mult is None else sd_mult))
         sl = np.broadcast_to(np.asarray(spread_line, dtype=np.float64), len(df))
         out = np.empty(len(df), dtype=np.float64)
         for i in range(len(df)):
             out[i] = float(
                 gh_integrated_win_prob(
                     comp["pred_margin"][i : i + 1],
-                    comp["margin_aleat_sigma"][i : i + 1],
-                    comp["margin_epist_sigma"][i : i + 1],
+                    comp["margin_aleat_sigma"][i : i + 1] * mult,
+                    comp["margin_epist_sigma"][i : i + 1] * mult,
                     df=self.config.t_df_mgn,
                     line=float(sl[i]),
                 )[0]
             )
         return out
 
-    def predict_over_prob(self, df: pd.DataFrame, total_line: np.ndarray | float) -> np.ndarray:
-        """P(home_score + away_score > total_line) under heteroscedastic Student-t."""
+    def predict_over_prob(
+        self,
+        df: pd.DataFrame,
+        total_line: np.ndarray | float,
+        *,
+        sd_mult: float | None = None,
+    ) -> np.ndarray:
+        """P(home_score + away_score > total_line) under heteroscedastic Student-t with OOS line-calibration SD."""
         comp = self.predict_components(df)
+        mult = max(0.1, float(self.config.tot_line_sd_mult if sd_mult is None else sd_mult))
         tl = np.broadcast_to(np.asarray(total_line, dtype=np.float64), len(df))
         out = np.empty(len(df), dtype=np.float64)
         for i in range(len(df)):
             out[i] = float(
                 student_t_over_prob(
                     comp["pred_total"][i],
-                    comp["total_sigma"][i],
+                    comp["total_sigma"][i] * mult,
                     float(tl[i]),
                     df=self.config.t_df_tot,
                 )
@@ -587,6 +643,8 @@ def build_nfl_match_features(
 
     # Per-team active roster tracker: pid -> [last_ord, last_sea, ewma_opct, ewma_dpct, pos_u, n_cur_sea]
     tm_roster: dict[str, dict[str, list[Any]]] = defaultdict(dict)
+    # Causal daily scoring totals tracker for 90-day league scoring offset (lg_tot_90d)
+    daily_tot_hist: list[tuple[float, float, int]] = []
 
     # Optional completed-season boundary checkpoint: caches (< live_season) rows + end-of-season
     # causal state so new-week / live-ESPN rebuilds replay ONLY live_season (~11% of games, bit-exact!)
@@ -626,7 +684,7 @@ def build_nfl_match_features(
             ckpt_fp = compute_source_fingerprint(
                 gridiron_source_paths("match_model.py", "ratings.py", "weather.py", "simulator.py", "distributions.py"),
                 extra_keys={
-                    "kind": "match_season_ckpt_v2",
+                    "kind": "match_season_ckpt_v3",
                     "min_season": int(min_season),
                     "live_season": live_season,
                     "cfg": cfg,
@@ -666,6 +724,7 @@ def build_nfl_match_features(
                 bu_roll_off.clear(); bu_roll_off.update(st_c["bu_roll_off"])
                 bu_roll_def.clear(); bu_roll_def.update(st_c["bu_roll_def"])
                 bu_roll_n.clear(); bu_roll_n.update(st_c["bu_roll_n"])
+                daily_tot_hist.clear(); daily_tot_hist.extend(st_c.get("daily_tot_hist", []))
                 g_iter = g_live
             except RuntimeError:
                 ckpt_save_spec = (ckpt_name, ckpt_fp, hist_max_ord)
@@ -680,6 +739,14 @@ def build_nfl_match_features(
     rows: list[dict[str, Any]] = []
     for day_ord, grp in g_iter.groupby("gameday_ord", sort=True):
         day_ord_f = float(day_ord)
+        # Strictly causal trailing 90-day league scoring mean (games with day_ord - 90 <= prev < day_ord)
+        s_90 = 0.0
+        c_90 = 0
+        for d_prev, tot_sum_p, tot_cnt_p in daily_tot_hist:
+            if (day_ord_f - 90.0) <= d_prev < day_ord_f:
+                s_90 += tot_sum_p
+                c_90 += tot_cnt_p
+        lg_tot_90d_cur = (s_90 + 40.0 * 44.5) / (float(c_90) + 40.0)
         for r in grp.itertuples(index=False):
             ht, at = str(r.h_canon), str(r.a_canon)
             sea, wk = int(r.season), int(r.week)
@@ -956,6 +1023,7 @@ def build_nfl_match_features(
                 "outdoor_precip": out_precip,
                 "wind_cold_int": wind_cold_int,
                 "div_game": float(r.div_game) if pd.notna(r.div_game) else 0.0,
+                "lg_tot_90d": float(lg_tot_90d_cur),
                 # Uncertainty context
                 "ridge_epistemic_sd": float(r.ridge_epistemic_sd),
                 "h_n_eff": float(r.h_n_eff),
@@ -965,6 +1033,8 @@ def build_nfl_match_features(
             })
 
         # Update causal trackers ONLY AFTER gameday completes!
+        day_tot_sum = 0.0
+        day_tot_cnt = 0
         for r in grp.itertuples(index=False):
             if pd.isna(r.home_score) or pd.isna(r.away_score):
                 continue
@@ -972,6 +1042,8 @@ def build_nfl_match_features(
             ht, at = str(r.h_canon), str(r.a_canon)
             sea = int(r.season)
             hs, as_ = float(r.home_score), float(r.away_score)
+            day_tot_sum += hs + as_
+            day_tot_cnt += 1
             if str(getattr(r, "game_type", "REG") or "REG") == "REG":
                 tm_games[(sea, ht)] += 1
                 tm_games[(sea, at)] += 1
@@ -991,6 +1063,8 @@ def build_nfl_match_features(
                     tm_qb_recent[(sea, tm_c)].append(qid)
                     if (gid, qid) in qb_stats:
                         qb_epa_hist[qid].append((day_ord_f, qb_stats[(gid, qid)]))
+        if day_tot_cnt > 0:
+            daily_tot_hist.append((day_ord_f, day_tot_sum, day_tot_cnt))
 
         # Update causal active-roster snap tracker ONLY AFTER gameday completes!
         sc_day = sc_by_day.get(day_ord_f)
@@ -1043,6 +1117,7 @@ def build_nfl_match_features(
                 "bu_roll_off": bu_roll_off,
                 "bu_roll_def": bu_roll_def,
                 "bu_roll_n": bu_roll_n,
+                "daily_tot_hist": daily_tot_hist,
             })
             load_or_build_checkpoint(
                 _c_name,
@@ -1096,14 +1171,50 @@ def _fit_margin_and_logit(
     return wm, m_sd, max(5.0, m_rsd), w_log
 
 
-def _fit_total_huber(tr: pd.DataFrame, cfg: NFLMatchConfig) -> tuple[HuberRegressor, np.ndarray, np.ndarray, float]:
+def _fit_total_huber(
+    tr: pd.DataFrame,
+    cfg: NFLMatchConfig,
+) -> tuple[WeightedHuberTotalModel, np.ndarray, np.ndarray, float]:
+    """Fit v10 recency-weighted + causal 90d league-offset + weather-L2 Huber Totals model."""
     Xt = tr[list(TOTAL_FEATS)].to_numpy(dtype=np.float64)
     t_mu = np.nanmean(Xt, axis=0)
     t_sd = np.maximum(1e-6, np.nanstd(Xt, axis=0))
     Xts = np.nan_to_num((Xt - t_mu) / t_sd, nan=0.0)
-    yt = tr["actual_total"].to_numpy(dtype=np.float64)
-    hub = HuberRegressor(alpha=cfg.huber_alpha_tot, epsilon=cfg.huber_epsilon, max_iter=500).fit(Xts, yt)
-    t_rsd = float(np.std(yt - hub.predict(Xts)))
+    yt_raw = tr["actual_total"].to_numpy(dtype=np.float64)
+    use_off = bool(cfg.tot_use_lg_offset and "lg_tot_90d" in tr.columns)
+    off = np.nan_to_num(tr["lg_tot_90d"].to_numpy(dtype=np.float64), nan=44.5) if use_off else np.full(len(tr), 44.5, dtype=np.float64)
+    yt = yt_raw - off
+
+    if cfg.tot_season_hl > 0.0 and "season" in tr.columns and len(tr) > 0:
+        sea_arr = tr["season"].to_numpy(dtype=np.float64)
+        max_s = float(np.nanmax(sea_arr))
+        wt = np.power(0.5, np.maximum(0.0, max_s - sea_arr) / float(cfg.tot_season_hl))
+    else:
+        wt = np.ones(len(tr), dtype=np.float64)
+
+    pen = np.array(
+        [cfg.tot_l2_wx if c in TOTAL_WEATHER_FEATS else cfg.tot_l2_base for c in TOTAL_FEATS],
+        dtype=np.float64,
+    )
+    delta = float(cfg.tot_huber_delta)
+
+    def _fg(w: np.ndarray) -> tuple[float, np.ndarray]:
+        r = (w[0] + Xts @ w[1:]) - yt
+        ar = np.abs(r)
+        loss = np.where(ar <= delta, 0.5 * r * r, delta * (ar - 0.5 * delta))
+        dr = np.where(ar <= delta, r, delta * np.sign(r))
+        g = np.empty_like(w)
+        g[0] = float(np.sum(wt * dr))
+        g[1:] = Xts.T @ (wt * dr) + pen * w[1:]
+        return float(np.sum(wt * loss) + 0.5 * np.sum(pen * (w[1:] ** 2))), g
+
+    w_hat = minimize(_fg, np.zeros(Xts.shape[1] + 1, dtype=np.float64), jac=True, method="L-BFGS-B").x
+    hub = WeightedHuberTotalModel(
+        coef_=w_hat[1:].copy(),
+        intercept_=float(w_hat[0]),
+        use_lg_offset=use_off,
+    )
+    t_rsd = float(np.std(yt_raw - hub.predict(Xts, lg_tot_90d=off)))
     return hub, t_mu, t_sd, max(5.0, t_rsd)
 
 
@@ -1147,7 +1258,13 @@ def fit_nfl_match_model(
         swm, sm_sd, _, _ = _fit_margin_and_logit(sub_tr, cfg)
         shub, st_mu, st_sd, _ = _fit_total_huber(sub_tr, cfg)
         sub_va["oof_mgn"] = np.nan_to_num(sub_va[list(MARGIN_FEATS)].to_numpy(dtype=np.float64) / sm_sd, nan=0.0) @ swm
-        sub_va["oof_tot"] = shub.predict(np.nan_to_num((sub_va[list(TOTAL_FEATS)].to_numpy(dtype=np.float64) - st_mu) / st_sd, nan=0.0))
+        sub_va_xts = np.nan_to_num((sub_va[list(TOTAL_FEATS)].to_numpy(dtype=np.float64) - st_mu) / st_sd, nan=0.0)
+        sub_va_off = (
+            np.nan_to_num(sub_va["lg_tot_90d"].to_numpy(dtype=np.float64), nan=44.5)
+            if (shub.use_lg_offset and "lg_tot_90d" in sub_va.columns)
+            else np.full(len(sub_va), 44.5, dtype=np.float64)
+        )
+        sub_va["oof_tot"] = shub.predict(sub_va_xts, lg_tot_90d=sub_va_off)
         oof_parts.append(sub_va)
 
     sigma_mgn_mdl = None
