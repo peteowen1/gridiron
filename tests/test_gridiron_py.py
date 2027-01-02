@@ -1185,3 +1185,40 @@ def test_wave4_match_v10_recency_offset_wx_l2_and_line_sd_symmetry() -> None:
     p_ov_cal = mdl_v10.predict_over_prob(r_ab, total_line=32.5)
     assert np.all(np.abs(p_ov_cal - 0.5) < np.abs(p_ov_raw - 0.5))
 
+
+def test_wpa_victory_formation_kneel_lock_physics() -> None:
+    """Verify wpa.py victory-formation kneel lock handles exact clock-burn & own-1-yd-line safety boundary."""
+    from types import SimpleNamespace
+    from gridiron_py.wpa import DualTrackWPModel, _compute_kneel_clock_arrays
+
+    df = pd.DataFrame([
+        # 0: 1st down, up +3, 100s left, def 0 TOs, midfield -> 3 kneels burn 114s >= 100s -> LOCKED!
+        {"qtr": 4, "score_differential": 3.0, "down": 1, "yardline_100": 50.0, "game_seconds_remaining": 100.0, "defteam_timeouts_remaining": 0},
+        # 1: 1st down, up +4, 49s left, def 1 TO, OWN 1-yd line (yardline_100=99, 2022_10_MIN_BUF) -> NOT locked (safety risk)!
+        {"qtr": 4, "score_differential": 4.0, "down": 1, "yardline_100": 99.0, "game_seconds_remaining": 49.0, "defteam_timeouts_remaining": 1},
+        # 2: 2nd down, up +1, 60s left, def 1 TO, own 30 -> 2 kneels - 1 TO = 38s < 60s -> NOT locked!
+        {"qtr": 4, "score_differential": 1.0, "down": 2, "yardline_100": 70.0, "game_seconds_remaining": 60.0, "defteam_timeouts_remaining": 1},
+        # 3: 3rd down, up +1, 35s left, def 0 TOs, own 25 -> 1 kneel = 38s >= 35s -> LOCKED!
+        {"qtr": 4, "score_differential": 1.0, "down": 3, "yardline_100": 75.0, "game_seconds_remaining": 35.0, "defteam_timeouts_remaining": 0},
+        # 4: 4th down, up +1, 20s left, def 0 TOs -> 4th down cannot kneel out -> NOT locked!
+        {"qtr": 4, "score_differential": 1.0, "down": 4, "yardline_100": 50.0, "game_seconds_remaining": 20.0, "defteam_timeouts_remaining": 0},
+        # 5: Trailing -1, 1st down, 30s left -> NOT locked!
+        {"qtr": 4, "score_differential": -1.0, "down": 1, "yardline_100": 50.0, "game_seconds_remaining": 30.0, "defteam_timeouts_remaining": 0},
+    ])
+    klock, kmargin = _compute_kneel_clock_arrays(df)
+    assert list(klock) == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    assert kmargin[0] > 0.0 and kmargin[3] > 0.0 and kmargin[2] < 0.0
+
+    # Dummy neutral classifier returning 0.85 everywhere -> predict_wp_neutral MUST floor locked rows to 0.999!
+    for c, v in [
+        ("half_seconds_remaining", 60.0), ("epv_geo", 0.5), ("exp_score_diff", 2.0),
+        ("exp_score_diff_time_ratio", 5.0), ("receive_2h_ko", 0.0), ("ydstogo", 10.0),
+        ("posteam_timeouts_remaining", 1.0),
+    ]:
+        df[c] = v
+    dummy = SimpleNamespace(predict_proba=lambda X: np.column_stack([np.full(len(X), 0.15), np.full(len(X), 0.85)]))
+    mdl = DualTrackWPModel(neutral_model=dummy, full_residual_model=None)
+    wp = mdl.predict_wp_neutral(df)
+    assert abs(wp[0] - 0.999) < 1e-9 and abs(wp[3] - 0.999) < 1e-9
+    assert abs(wp[1] - 0.85) < 1e-9 and abs(wp[2] - 0.85) < 1e-9 and abs(wp[4] - 0.85) < 1e-9
+
