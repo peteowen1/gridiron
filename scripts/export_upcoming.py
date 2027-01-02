@@ -517,7 +517,7 @@ def export_upcoming_nfl(
     generated_at = pd.Timestamp.now("UTC").isoformat()
     match_payload = {
         "generated_at": generated_at,
-        "model_version": "gridiron_match_v9_market_free",
+        "model_version": "gridiron_match_v10_market_free",
         "market_free": True,
         "n_games": len(match_records),
         "games": match_records,
