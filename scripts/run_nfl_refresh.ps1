@@ -81,6 +81,12 @@ if ($env:CLOUDFLARE_API_TOKEN) {
 # 5) Grade settled NFL shadow CLV & outcomes
 Invoke-Step "Grade NFL shadow CLV & settled outcomes" @("$repoDir\scripts\grade_nfl_shadow_clv.py")
 
+# 5b) Log & grade live Sportsbet NFL Futures shadow ledger (Division, Conference, Super Bowl)
+$sbArchive = "C:\dev\local_odds_cache\sportsbet_archive"
+if (Test-Path $sbArchive) {
+    Invoke-Step "Log & grade NFL Futures shadow ledger" @("$repoDir\scripts\log_nfl_futures_shadow.py")
+}
+
 $totalSw.Stop()
 "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] DONE (total $([math]::Round($totalSw.Elapsed.TotalSeconds, 1))s)" | Tee-Object -FilePath $logFile -Append
 exit 0

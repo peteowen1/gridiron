@@ -1222,3 +1222,93 @@ def test_wpa_victory_formation_kneel_lock_physics() -> None:
     assert abs(wp[0] - 0.999) < 1e-9 and abs(wp[3] - 0.999) < 1e-9
     assert abs(wp[1] - 0.85) < 1e-9 and abs(wp[2] - 0.85) < 1e-9 and abs(wp[4] - 0.85) < 1e-9
 
+
+def test_nfl_futures_shadow_ledger_decomposition_and_grading() -> None:
+    """Verify Sportsbet NFL Futures shadow ledger canonicalization, edge decomposition, CLV & grading."""
+    import importlib.util
+    import pathlib
+
+    script_path = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "log_nfl_futures_shadow.py"
+    spec = importlib.util.spec_from_file_location("log_nfl_futures_shadow", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1) Canonicalization accepts main futures and rejects novelties / awards / win totals
+    assert mod.canonicalize_sb_futures_market("NFC North Winner 2026-27") == "NFC_NORTH_WINNER"
+    assert mod.canonicalize_sb_futures_market("AFC Championship Winner 2026-27") == "AFC_CONF_WINNER"
+    assert mod.canonicalize_sb_futures_market("Super Bowl LXI Winner") == "SUPER_BOWL_WINNER"
+    assert mod.canonicalize_sb_futures_market("Chicago Bears - Regular Season Wins 2026-27") is None
+    assert mod.canonicalize_sb_futures_market("Super Bowl LXI MVP") is None
+    assert mod.canonicalize_sb_futures_market("Jay-Z First Song Performed") is None
+
+    # 2) Power devig sums to 1.0 and compresses longshot more than favorite
+    p_dv = mod.power_devig_probs(np.array([1.30, 3.00]))
+    assert abs(float(p_dv.sum()) - 1.0) < 1e-9
+    assert p_dv[1] < (1.0 / 3.00) / (1.0 / 1.30 + 1.0 / 3.00)
+
+    # 3) Match Betting extraction + edge decomposition + 2-snapshot CLV + settlement grading
+    sb_s1 = pd.DataFrame([
+        {
+            "fetched_utc": "2027-01-02T03:22:00Z", "competition": "NFL",
+            "event_name": "Detroit Lions At Chicago Bears", "market_name": "Match Betting",
+            "selection_name": "Chicago Bears", "win_price": 1.37, "sel_status": "A",
+        },
+        {
+            "fetched_utc": "2027-01-02T03:22:00Z", "competition": "NFL",
+            "event_name": "Detroit Lions At Chicago Bears", "market_name": "Match Betting",
+            "selection_name": "Detroit Lions", "win_price": 3.13, "sel_status": "A",
+        },
+        {
+            "fetched_utc": "2027-01-02T03:22:00Z", "competition": "NFL Futures",
+            "event_name": "NFL Futures 2026-27", "market_name": "NFC North Winner 2026-27",
+            "selection_name": "Chicago Bears", "win_price": 1.30, "sel_status": "A",
+        },
+        {
+            "fetched_utc": "2027-01-02T03:22:00Z", "competition": "NFL Futures",
+            "event_name": "NFL Futures 2026-27", "market_name": "NFC North Winner 2026-27",
+            "selection_name": "Detroit Lions", "win_price": 3.00, "sel_status": "A",
+        },
+    ])
+    mprobs = mod.extract_sb_match_home_probs(sb_s1)
+    assert ("DET", "CHI") in mprobs and 0.65 < mprobs[("DET", "CHI")] < 0.74
+
+    pure_fut = pd.DataFrame([
+        {"team": "CHI", "win_div_pct": 58.0, "win_conf_pct": 13.0, "win_sb_pct": 5.5},
+        {"team": "DET", "win_div_pct": 42.0, "win_conf_pct": 16.0, "win_sb_pct": 7.5},
+    ])
+    mkt_fut = pd.DataFrame([
+        {"team": "CHI", "win_div_pct": 71.5, "win_conf_pct": 14.0, "win_sb_pct": 6.0},
+        {"team": "DET", "win_div_pct": 28.5, "win_conf_pct": 14.5, "win_sb_pct": 6.5},
+    ])
+    r1 = mod.build_snapshot_rows(
+        sb_s1, pure_fut, mkt_fut, season=2026, stage="pre_wk17",
+        n_reg_completed=241, n_reg_remaining=31, n_po_completed=0, n_mkt_overridden=15, sb_file="sb1.parquet",
+    )
+    assert len(r1) == 2
+    det_r1 = r1[r1["team"] == "DET"].iloc[0]
+    # Exact decomposition: edge_devig_pp == pure_futures_edge_pp + game_line_view_pp (within rounding)
+    assert abs(det_r1["edge_devig_pp"] - (det_r1["pure_futures_edge_pp"] + det_r1["game_line_view_pp"])) <= 0.05
+    assert det_r1["ev_raw_pct"] > 20.0 and 0.0 < det_r1["kelly_quarter_stake"] <= 0.02
+
+    # Second snapshot where DET shortens from 3.00 -> 2.40 (positive CLV!)
+    sb_s2 = sb_s1.copy()
+    sb_s2["fetched_utc"] = "2027-01-03T03:00:00Z"
+    sb_s2.loc[sb_s2["selection_name"] == "Detroit Lions", "win_price"] = 2.40
+    sb_s2.loc[(sb_s2["selection_name"] == "Chicago Bears") & (sb_s2["competition"] == "NFL Futures"), "win_price"] = 1.55
+    r2 = mod.build_snapshot_rows(
+        sb_s2, pure_fut, mkt_fut, season=2026, stage="pre_wk17",
+        n_reg_completed=241, n_reg_remaining=31, n_po_completed=0, n_mkt_overridden=15, sb_file="sb2.parquet",
+    )
+    graded, summary = mod.grade_ledger(
+        pd.concat([r1, r2], ignore_index=True),
+        settled_winners={(2026, "NFC_NORTH_WINNER"): "DET"},
+    )
+    assert summary["n_snapshots"] == 2
+    assert summary["clv"]["mean_ev_clv_pp"] > 5.0
+    assert summary["settled_first_seen"]["n_markets_settled"] == 1
+    assert summary["settled_first_seen"]["n_ev_bets"] == 1
+    assert abs(summary["settled_first_seen"]["flat_pnl_u"] - 2.0) < 1e-6  # won at 3.00 -> +2.0u
+    assert summary["settled_first_seen"]["model_brier"] < summary["settled_first_seen"]["sb_devig_brier"]
+
+
